@@ -22,7 +22,50 @@ It replicates the complete **Planner -> Executor -> Host-Verified Evidence -> Cl
 
 ---
 
-## Planned Tech Stack
+## Getting Started & Running the App
+
+### Prerequisites
+- **Rust 1.89+** (`rustup`)
+- **Node.js 18+** (for the Playwright browser sidecar in `sidecar/`)
+- **FFmpeg** on `PATH` *(optional, for compressing recorded run videos to `.mp4`)*
+
+### 1. Install Playwright Sidecar Dependencies
+
+```bash
+cd sidecar
+npm install
+npx playwright install chromium
+cd ..
+```
+
+### 2. Run the Desktop App (Development)
+
+```bash
+cargo run -p recette-ui
+```
+
+### 3. Build & Run the Release Binary
+
+```bash
+cargo build --release -p recette-ui
+# Windows: .\target\release\recettepilot.exe
+# macOS / Linux: ./target/release/recettepilot
+```
+
+### 4. Configure API Keys & Your First Project
+1. Open **Settings**, choose **Gemini API** or **OpenAI-Compatible**, and save your API key (stored securely in your OS keychain).
+2. Open **Projects** to create your target project (`base_url`, `run_prefix`, active environment).
+3. Open **Test Plans** to paste, parse, and materialize a YAML or JSON test plan.
+
+### 5. Run the Workspace Test Suite
+
+```bash
+cargo test --workspace
+```
+
+---
+
+## Tech Stack
 
 | Layer | Technology |
 | :--- | :--- |
@@ -35,7 +78,7 @@ It replicates the complete **Planner -> Executor -> Host-Verified Evidence -> Cl
 
 ---
 
-## Planned Repository Structure
+## Repository Structure
 
 ```text
 RecettePilot/
