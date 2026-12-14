@@ -1,0 +1,12 @@
+[package]
+name = "recette-orchestrator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+recette-core.workspace = true
+serde.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

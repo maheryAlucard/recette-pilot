@@ -1,0 +1,19 @@
+[package]
+name = "recette-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "recettepilot"
+path = "src/main.rs"
+
+[dependencies]
+cpui.workspace = true
+recette-core.workspace = true
+recette-storage.workspace = true
+recette-browser.workspace = true
+recette-orchestrator.workspace = true
+recette-exporter.workspace = true
+uuid.workspace = true

@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.env
+.rust-anything/
+data/
+sidecar/node_modules/
+evidence/
