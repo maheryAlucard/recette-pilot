@@ -656,4 +656,63 @@ mod tests {
             }
         );
     }
+
+    #[tokio::test]
+    async fn planner_transforms_natural_language_into_test_plan() {
+        let fenced_plan_json = r#"```json
+{
+  "suite": {
+    "name": "Bluestocks Checkout Recette",
+    "base_url": "https://staging.bluestocks.xyz",
+    "language": "en"
+  },
+  "variables": {
+    "RUN_PREFIX": "RECETTE-"
+  },
+  "accounts": {
+    "cashier": {
+      "role": "Caissière",
+      "email": "cashier@bluestocks.xyz",
+      "login_mode": "form"
+    }
+  },
+  "scenarios": [
+    {
+      "id": "SC-01",
+      "module": "POS",
+      "title": "Create sale with {{RUN_PREFIX}}item",
+      "account": "cashier",
+      "routes": ["/pos"],
+      "steps": ["Log in as cashier", "Add item to cart", "Complete checkout"],
+      "cross_checks": ["Order appears in sales ledger"],
+      "capture_screenshot": true
+    }
+  ]
+}
+```"#;
+
+        let client = MockLlmClient::new(vec![LlmResponse {
+            text: Some(fenced_plan_json.to_string()),
+            tool_calls: Vec::new(),
+        }]);
+
+        let planner = Planner::new();
+        let plan = planner
+            .transform_to_test_plan(
+                &client,
+                "Test that a cashier can log in, ring up an item, and verify it in the sales ledger.",
+                Some("Bluestocks"),
+                Some("https://staging.bluestocks.xyz"),
+                Some("RECETTE-"),
+            )
+            .await
+            .expect("transform natural language into TestPlan");
+
+        assert_eq!(plan.suite.name, "Bluestocks Checkout Recette");
+        assert_eq!(plan.suite.base_url, "https://staging.bluestocks.xyz");
+        assert!(plan.accounts.contains_key("cashier"));
+        assert_eq!(plan.scenarios.len(), 1);
+        assert_eq!(plan.scenarios[0].id, "SC-01");
+        assert!(plan.scenarios[0].capture_screenshot);
+    }
 }

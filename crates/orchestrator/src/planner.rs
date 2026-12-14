@@ -1,5 +1,5 @@
 use recette_browser::PageSnapshot;
-use recette_core::{HostVerifiedFacts, StepTrace};
+use recette_core::{HostVerifiedFacts, StepTrace, TestPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -92,6 +92,80 @@ impl Planner {
             OrchestratorError::InvalidLlmResponse("Planner returned empty text".to_string())
         })?;
         parse_json_response::<Vec<PlannedScenario>>(&raw)
+    }
+
+    pub async fn transform_to_test_plan(
+        &self,
+        client: &dyn LlmClient,
+        raw_input: &str,
+        project_name: Option<&str>,
+        base_url: Option<&str>,
+        run_prefix: Option<&str>,
+    ) -> Result<TestPlan, OrchestratorError> {
+        let mut context_lines = Vec::new();
+        if let Some(name) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
+            context_lines.push(format!("Project Name: {name}"));
+        }
+        if let Some(url) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+            context_lines.push(format!("Base URL: {url}"));
+        }
+        if let Some(prefix) = run_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            context_lines.push(format!("Run Prefix: {prefix}"));
+        }
+
+        let user_content = if context_lines.is_empty() {
+            raw_input.to_string()
+        } else {
+            format!(
+                "Project Context:\n{}\n\nUser Input:\n{}",
+                context_lines.join("\n"),
+                raw_input
+            )
+        };
+
+        let request = LlmRequest {
+            system_instruction: Some(
+                "You are a senior QA architect. Convert ANY user input (natural language in any \
+                 language, bullet points, rough QA notes, or partial/malformed YAML or JSON) into \
+                 a complete, valid JSON object strictly matching the TestPlan schema:\n\
+                 {\n\
+                   \"suite\": { \"name\": string, \"base_url\": string, \"language\": \"en\" | \"fr\" | ... },\n\
+                   \"variables\": { \"RUN_PREFIX\": string, ... },\n\
+                   \"accounts\": { \"<role_key>\": { \"role\": string, \"email\": string, \"login_mode\": \"form\" | \"sso\" | \"api\" } },\n\
+                   \"scenarios\": [\n\
+                     {\n\
+                       \"id\": \"SC-01\",\n\
+                       \"module\": string,\n\
+                       \"title\": string,\n\
+                       \"account\": \"<role_key>\" | null,\n\
+                       \"routes\": [string],\n\
+                       \"steps\": [string],\n\
+                       \"cross_checks\": [string],\n\
+                       \"capture_screenshot\": boolean\n\
+                     }\n\
+                   ]\n\
+                 }\n\
+                 Use the provided Project Context for sensible defaults when omitted in the input. \
+                 Ensure scenario IDs are sequential (SC-01, SC-02, ...), every scenario has clear \
+                 actionable steps and cross_checks, and all referenced account keys exist in accounts. \
+                 Return ONLY valid JSON."
+                    .to_string(),
+            ),
+            messages: vec![LlmMessage {
+                role: "user".to_string(),
+                content: user_content,
+            }],
+            tools: Vec::new(),
+            json_mode: true,
+        };
+
+        let response = client.generate(request).await?;
+        let raw = response.text.ok_or_else(|| {
+            OrchestratorError::InvalidLlmResponse(
+                "Planner transform returned empty text".to_string(),
+            )
+        })?;
+        parse_json_response::<TestPlan>(&raw)
     }
 
     pub async fn diagnose_and_replan(

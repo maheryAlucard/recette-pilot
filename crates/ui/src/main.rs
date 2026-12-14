@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 
-use cpui::{App, Options, Ui};
+use cpui::{App, IconName, Options, Style, Tone, Ui};
 use recette_core::{
     Account, DiffChange, HttpErrorFact, NewProject, Project, RunDiff, RunnerEvent, TestPlan,
 };
+use recette_orchestrator::{GeminiClient, OpenAiCompatibleClient, Planner};
 use recette_storage::{KeyringSecretStore, SecretStore, Storage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -33,13 +35,14 @@ enum NavTab {
 }
 
 impl NavTab {
-    const ALL: [Self; 5] = [
+    const WORKSPACE: [Self; 4] = [
         Self::Projects,
         Self::TestPlans,
         Self::LiveRunner,
         Self::Reports,
-        Self::Settings,
     ];
+
+    const SYSTEM: [Self; 1] = [Self::Settings];
 
     fn label(self) -> &'static str {
         match self {
@@ -48,6 +51,16 @@ impl NavTab {
             Self::LiveRunner => "Live Runner",
             Self::Reports => "Reports",
             Self::Settings => "Settings",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Projects => IconName::Folders,
+            Self::TestPlans => IconName::FileCode,
+            Self::LiveRunner => IconName::Play,
+            Self::Reports => IconName::FileText,
+            Self::Settings => IconName::Settings,
         }
     }
 }
@@ -109,6 +122,8 @@ struct RecettePilotApp {
     plan_source_input: String,
     parsed_plan: Option<TestPlan>,
     plan_parse_error: Option<String>,
+    plan_transform_rx: Option<std_mpsc::Receiver<Result<TestPlan, String>>>,
+    plan_transforming: bool,
     latest_run_diff: Option<RunDiff>,
 }
 
@@ -135,6 +150,8 @@ impl RecettePilotApp {
             plan_source_input: String::new(),
             parsed_plan: None,
             plan_parse_error: None,
+            plan_transform_rx: None,
+            plan_transforming: false,
             latest_run_diff: None,
         };
 
@@ -314,63 +331,156 @@ impl RecettePilotApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
-        ui.column().w(230).h_fill().p(16).gap(12).children(|ui| {
-            ui.heading("RecettePilot");
-            ui.text("Pure-Rust E2E Recette").text_sm().muted();
-            ui.badge("Phase 0 · CPUI");
+        let theme = ui.theme();
+        let project_count = self.projects.len();
+        let scenario_count = self.parsed_plan.as_ref().map(|p| p.scenarios.len());
+        let trace_count = self.live_runner.step_traces.len();
 
-            ui.column().w_fill().gap(6).py(8).children(|ui| {
-                for tab in NavTab::ALL {
-                    let active = self.active_tab == tab;
-                    let btn = ui.button(tab.label()).w_fill();
-                    let clicked = if active {
-                        btn.primary().clicked()
-                    } else {
-                        btn.ghost().clicked()
-                    };
-                    if clicked {
-                        self.active_tab = tab;
+        ui.column()
+            .w(260)
+            .h_fill()
+            .bg_surface()
+            .bordered()
+            .p(14)
+            .gap(12)
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.container(
+                        Style::row()
+                            .size(34, 34)
+                            .center()
+                            .rounded(theme.radius)
+                            .bg(theme.accent),
+                    )
+                    .children(|ui| {
+                        ui.icon(IconName::Rocket)
+                            .size(18)
+                            .text_color(theme.accent_foreground);
+                    });
+
+                    ui.column().gap(2).children(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.text("RecettePilot").font_bold();
+                            ui.badge("v0.1").primary();
+                        });
+                        ui.text("E2E Functional Recette").text_sm().muted();
+                    });
+                });
+
+                ui.container(Style::default().w_fill().h(1).bg(theme.border));
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.sidebar_label("WORKSPACE");
+                    for tab in NavTab::WORKSPACE {
+                        let item = ui
+                            .sidebar_item(&mut self.active_tab, tab, tab.label())
+                            .icon(tab.icon());
+                        match tab {
+                            NavTab::Projects if project_count > 0 => {
+                                item.badge(project_count);
+                            }
+                            NavTab::TestPlans => {
+                                if let Some(count) = scenario_count {
+                                    item.badge(count);
+                                }
+                            }
+                            NavTab::LiveRunner if trace_count > 0 => {
+                                item.badge(trace_count);
+                            }
+                            _ => {}
+                        }
                     }
-                }
-            });
 
-            ui.spacer();
+                    ui.sidebar_label("SYSTEM");
+                    for tab in NavTab::SYSTEM {
+                        ui.sidebar_item(&mut self.active_tab, tab, tab.label())
+                            .icon(tab.icon());
+                    }
+                });
 
-            ui.column().w_fill().p(10).gap(4).children(|ui| {
-                ui.text("ACTIVE PROJECT").text_sm().muted();
-                if let Some(project) = self.selected_project() {
-                    ui.text(&project.name).font_semibold();
-                    ui.text(&project.base_url).text_sm().muted();
-                    ui.text(format_args!(
-                        "{} · {}",
-                        project.active_environment, project.run_prefix
-                    ))
-                    .text_sm()
-                    .muted();
-                } else {
-                    ui.text("None selected").text_sm().muted();
-                }
+                ui.spacer();
+
+                ui.column()
+                    .w_fill()
+                    .bg_muted()
+                    .bordered()
+                    .rounded_md()
+                    .p(12)
+                    .gap(8)
+                    .children(|ui| {
+                        ui.row().w_fill().justify_between().items_center().children(|ui| {
+                            ui.text("ACTIVE PROJECT").text_sm().muted().font_bold();
+                            if self.selected_project().is_some() {
+                                ui.badge("Active").success();
+                            } else {
+                                ui.badge("None");
+                            }
+                        });
+
+                        if let Some(project) = self.selected_project() {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.icon(IconName::Globe)
+                                    .size(15)
+                                    .text_color(theme.accent);
+                                ui.text(truncate_display(&project.name, 22))
+                                    .font_semibold();
+                            });
+                            ui.text(truncate_display(&project.base_url, 30))
+                                .text_sm()
+                                .muted()
+                                .mono();
+                            ui.row().gap(6).items_center().children(|ui| {
+                                ui.badge(&project.active_environment).primary();
+                                ui.kbd(&project.run_prefix);
+                                ui.spacer();
+                                ui.text(format_args!("{} roles", self.accounts.len()))
+                                    .text_sm()
+                                    .muted();
+                            });
+                        } else {
+                            ui.text("No project selected").text_sm().font_medium();
+                            ui.text("Select or create a project in Projects to bind URL & prefix.")
+                                .text_sm()
+                                .muted();
+                        }
+                    });
             });
-        });
     }
 
     fn render_banners(&self, ui: &mut Ui<'_>) {
         if let Some(msg) = &self.status_message {
-            ui.text(msg).text_sm();
+            ui.alert(msg).success();
         }
         if let Some(err) = &self.error_message {
-            ui.text(err).text_sm();
+            ui.alert(err).danger();
         }
     }
 
     fn render_projects_view(&mut self, ui: &mut Ui<'_>) {
-        ui.heading("Projects");
-        ui.text("Manage target web applications, base URLs, and test-data prefixes.")
-            .muted();
+        let theme = ui.theme();
+        ui.row().w_fill().justify_between().items_center().children(|ui| {
+            ui.column().gap(2).children(|ui| {
+                ui.heading("Projects");
+                ui.text("Manage target web applications, base URLs, and test-data isolation prefixes.")
+                    .muted();
+            });
+            ui.badge(format_args!("{} total", self.projects.len()))
+                .primary();
+        });
 
-        ui.column().w_fill().p(16).gap(10).children(|ui| {
-            ui.text("Add Project").font_semibold();
-            ui.row().w_fill().gap(10).children(|ui| {
+        ui.card().w_fill().p(16).gap(12).children(|ui| {
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.icon(IconName::PlusCircle)
+                    .size(18)
+                    .text_color(theme.accent);
+                ui.text("Create New Project").font_semibold();
+                ui.spacer();
+                ui.text("Target app, base URL & run prefix")
+                    .text_sm()
+                    .muted();
+            });
+
+            ui.row().w_fill().gap(12).children(|ui| {
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.field("Project Name").children(|ui| {
                         ui.text_input(&mut self.form_name)
@@ -387,7 +497,7 @@ impl RecettePilotApp {
                 });
             });
 
-            ui.row().w_fill().gap(10).children(|ui| {
+            ui.row().w_fill().gap(12).children(|ui| {
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.field("Run Prefix").children(|ui| {
                         ui.text_input(&mut self.form_run_prefix)
@@ -404,15 +514,22 @@ impl RecettePilotApp {
                 });
             });
 
-            ui.row().gap(8).children(|ui| {
-                if ui.button("Create Project").primary().clicked() {
+            ui.row().w_fill().justify_end().gap(8).children(|ui| {
+                if ui
+                    .button("Create Project")
+                    .icon(IconName::Plus)
+                    .primary()
+                    .clicked()
+                {
                     self.add_project();
                 }
             });
         });
 
-        ui.text(format_args!("Saved Projects ({})", self.projects.len()))
-            .font_semibold();
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("Saved Projects").font_semibold();
+            ui.badge(self.projects.len());
+        });
 
         let project_snapshots: Vec<(Project, i64, i64, i64)> = self
             .projects
@@ -435,42 +552,68 @@ impl RecettePilotApp {
         let mut delete_id = None;
 
         if project_snapshots.is_empty() {
-            ui.text("No projects yet. Create your first project above.")
-                .muted();
+            ui.empty("No projects yet")
+                .icon(IconName::Folders)
+                .description(
+                    "Create your first target web application above to start running E2E recette suites.",
+                );
         } else {
             for (project, suites, runs, anomalies) in project_snapshots {
                 let is_selected = self.selected_project_id == Some(project.id);
-                ui.row()
-                    .w_fill()
-                    .p(12)
-                    .gap(12)
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.column().gap(2).children(|ui| {
+                ui.card().w_fill().p(14).gap(10).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(12)
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.column().gap(6).children(|ui| {
+                                ui.row().gap(8).items_center().children(|ui| {
+                                    ui.icon(IconName::Globe).size(16).text_color(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.muted_foreground
+                                    });
+                                    ui.text(&project.name).font_semibold();
+                                    ui.badge(&project.active_environment).primary();
+                                    if is_selected {
+                                        ui.badge("Active")
+                                            .success()
+                                            .icon(IconName::Check);
+                                    }
+                                });
+                                ui.text(&project.base_url).text_sm().muted().mono();
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    ui.kbd(&project.run_prefix);
+                                    ui.badge(format_args!("{suites} suites"));
+                                    ui.badge(format_args!("{runs} runs"));
+                                    let anomaly_tone = if anomalies > 0 {
+                                        Tone::Danger
+                                    } else {
+                                        Tone::Neutral
+                                    };
+                                    ui.badge(format_args!("{anomalies} anomalies"))
+                                        .tone(anomaly_tone);
+                                });
+                            });
                             ui.row().gap(8).items_center().children(|ui| {
-                                ui.text(&project.name).font_semibold();
-                                ui.badge(&project.active_environment);
-                                if is_selected {
-                                    ui.badge("Active");
+                                if !is_selected
+                                    && ui.button("Set Active").primary().small().clicked()
+                                {
+                                    select_id = Some(project.id);
+                                }
+                                if ui
+                                    .button("Delete")
+                                    .icon(IconName::Trash)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    delete_id = Some(project.id);
                                 }
                             });
-                            ui.text(format_args!(
-                                "{} · prefix {} · {} suites · {} runs · {} anomalies",
-                                project.base_url, project.run_prefix, suites, runs, anomalies
-                            ))
-                            .text_sm()
-                            .muted();
                         });
-                        ui.row().gap(8).children(|ui| {
-                            if !is_selected && ui.button("Select").outline().small().clicked() {
-                                select_id = Some(project.id);
-                            }
-                            if ui.button("Delete").outline().small().clicked() {
-                                delete_id = Some(project.id);
-                            }
-                        });
-                    });
+                });
             }
         }
 
@@ -481,6 +624,26 @@ impl RecettePilotApp {
         if let Some(id) = delete_id {
             self.delete_project(id);
         }
+    }
+
+    fn sample_plan_yaml(&self) -> String {
+        let (suite_name, base_url, run_prefix) = if let Some(project) = self.selected_project() {
+            (
+                format!("{} Recette Suite", project.name),
+                project.base_url.clone(),
+                project.run_prefix.clone(),
+            )
+        } else {
+            (
+                "Sample E2E Recette Suite".to_string(),
+                "https://staging.example.test".to_string(),
+                "RECETTE-".to_string(),
+            )
+        };
+
+        format!(
+            "suite:\n  name: {suite_name}\n  base_url: {base_url}\n  language: en\nvariables:\n  RUN_PREFIX: {run_prefix}\naccounts:\n  manager:\n    role: Manager\n    email: manager@example.test\n    login_mode: form\nscenarios:\n  - id: SC-01\n    module: Auth\n    title: Sign in and verify dashboard for {{{{RUN_PREFIX}}}}run\n    account: manager\n    routes:\n      - /login\n      - /dashboard\n    steps:\n      - Navigate to /login\n      - Sign in using manager credentials\n      - Verify dashboard KPI cards load without HTTP errors\n    cross_checks:\n      - Active user badge displays Manager\n    capture_screenshot: true\n"
+        )
     }
 
     fn parse_active_plan(&mut self) {
@@ -502,84 +665,390 @@ impl RecettePilotApp {
         }
     }
 
-    fn render_test_plans_view(&mut self, ui: &mut Ui<'_>) {
-        ui.heading("Test Plans");
-        ui.text("Declarative YAML/JSON suites, {{VAR}} substitution, and multi-role RBAC accounts.")
-            .muted();
+    fn transform_plan_with_llm(&mut self) {
+        if self.plan_transforming {
+            return;
+        }
+        self.plan_parse_error = None;
+        self.error_message = None;
+        self.status_message = None;
 
-        if let Some(project) = self.selected_project() {
-            ui.text(format_args!(
-                "Active Project: {} ({}) — {} configured role accounts · prefix {}",
-                truncate_display(&project.name, 48),
-                truncate_display(&project.base_url, 60),
-                self.accounts.len(),
-                project.run_prefix
-            ))
-            .text_sm();
-        } else {
-            ui.text("Select or create a project first to bind RUN_PREFIX overrides.")
-                .muted();
+        let raw_input = self.plan_source_input.trim().to_string();
+        if raw_input.is_empty() {
+            self.plan_parse_error = Some(
+                "Enter natural language instructions, notes, or YAML/JSON in the editor first."
+                    .to_string(),
+            );
+            return;
         }
 
-        ui.column().w_fill().p(12).gap(8).children(|ui| {
-            ui.text("Load & Materialize YAML / JSON Test Plan")
-                .font_semibold();
-            ui.field("Test Plan Source (YAML or JSON)").children(|ui| {
-                ui.text_input(&mut self.plan_source_input)
-                    .placeholder("Paste YAML or JSON test plan...")
-                    .response()
+        let provider_id = self.current_provider_id();
+        let api_key = match self.secrets.get_api_key(provider_id) {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            Ok(_) => {
+                self.plan_parse_error = Some(format!(
+                    "No API key configured for '{provider_id}'. Open Settings and save your API key in the OS keychain."
+                ));
+                return;
+            }
+            Err(err) => {
+                self.plan_parse_error = Some(format!("Failed to read API key from keychain: {err}"));
+                return;
+            }
+        };
+
+        let provider_idx = self.provider_idx;
+        let (project_name, base_url, run_prefix) = self
+            .selected_project()
+            .map(|p| {
+                (
+                    Some(p.name.clone()),
+                    Some(p.base_url.clone()),
+                    Some(p.run_prefix.clone()),
+                )
+            })
+            .unwrap_or((None, None, None));
+
+        let (tx, rx) = std_mpsc::channel();
+        self.plan_transform_rx = Some(rx);
+        self.plan_transforming = true;
+
+        std::thread::spawn(move || {
+            let result = (|| -> Result<TestPlan, String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("Failed to start async runtime: {e}"))?;
+
+                rt.block_on(async move {
+                    let planner = Planner::new();
+                    match provider_idx {
+                        1 => {
+                            let client = OpenAiCompatibleClient::new(api_key, "gpt-4o-mini", None)
+                                .map_err(|e| e.to_string())?;
+                            planner
+                                .transform_to_test_plan(
+                                    &client,
+                                    &raw_input,
+                                    project_name.as_deref(),
+                                    base_url.as_deref(),
+                                    run_prefix.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                        _ => {
+                            let client = GeminiClient::new(api_key, "gemini-2.5-flash")
+                                .map_err(|e| e.to_string())?;
+                            planner
+                                .transform_to_test_plan(
+                                    &client,
+                                    &raw_input,
+                                    project_name.as_deref(),
+                                    base_url.as_deref(),
+                                    run_prefix.as_deref(),
+                                )
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                })
+            })();
+
+            let _ = tx.send(result);
+        });
+    }
+
+    fn drain_plan_transform_events(&mut self) {
+        let Some(rx) = &self.plan_transform_rx else {
+            return;
+        };
+
+        match rx.try_recv() {
+            Ok(Ok(plan)) => {
+                self.plan_transforming = false;
+                self.plan_transform_rx = None;
+                self.plan_parse_error = None;
+                match plan.to_yaml() {
+                    Ok(yaml) => self.plan_source_input = yaml,
+                    Err(err) => {
+                        self.plan_parse_error = Some(format!(
+                            "Generated plan could not be serialized to YAML: {err}"
+                        ));
+                    }
+                }
+                let mut overrides = BTreeMap::new();
+                if let Some(project) = self.selected_project()
+                    && !project.run_prefix.trim().is_empty()
+                {
+                    overrides.insert("RUN_PREFIX".to_string(), project.run_prefix.clone());
+                }
+                let materialized = plan.materialize(&overrides);
+                let count = materialized.scenarios.len();
+                self.parsed_plan = Some(materialized);
+                self.status_message = Some(format!(
+                    "AI generated & materialized test plan ({count} scenarios)."
+                ));
+            }
+            Ok(Err(err)) => {
+                self.plan_transforming = false;
+                self.plan_transform_rx = None;
+                self.plan_parse_error = Some(err);
+            }
+            Err(std_mpsc::TryRecvError::Empty) => {}
+            Err(std_mpsc::TryRecvError::Disconnected) => {
+                self.plan_transforming = false;
+                self.plan_transform_rx = None;
+                self.plan_parse_error =
+                    Some("LLM plan transformation worker terminated unexpectedly.".to_string());
+            }
+        }
+    }
+
+    fn render_test_plans_view(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.column().gap(2).children(|ui| {
+            ui.heading("Test Plans");
+            ui.text("Write natural language specs, rough QA notes, or YAML/JSON — AI transforms any input into a structured, replayable suite.")
+                .muted();
+        });
+
+        if let Some(project) = self.selected_project() {
+            ui.card().w_fill().p(12).gap(8).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Globe)
+                            .size(16)
+                            .text_color(theme.accent);
+                        ui.text(truncate_display(&project.name, 42))
+                            .font_semibold();
+                        ui.badge(&project.active_environment).primary();
+                        ui.text(truncate_display(&project.base_url, 48))
+                            .text_sm()
+                            .muted()
+                            .mono();
+                    });
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.kbd(&project.run_prefix);
+                        ui.badge(format_args!("{} roles", self.accounts.len()));
+                    });
+                });
             });
-            ui.row().gap(8).children(|ui| {
-                if ui.button("Parse & Materialize Plan").primary().clicked() {
-                    self.parse_active_plan();
+        } else {
+            ui.alert("Select or create a project in Projects to bind base URL and RUN_PREFIX overrides.")
+                .warning();
+        }
+
+        ui.card().w_fill().p(14).gap(10).children(|ui| {
+            let line_count = self.plan_source_input.lines().count().max(1);
+            let char_count = self.plan_source_input.chars().count();
+
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Code)
+                        .size(16)
+                        .text_color(theme.accent);
+                    ui.text("Plan Editor").font_semibold();
+                    ui.badge("YAML / JSON / Natural Language").primary();
+                });
+
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.text(format_args!("{line_count} ln · {char_count} ch"))
+                        .text_sm()
+                        .muted()
+                        .mono();
+                    if ui.button("Load Sample").outline().small().clicked() {
+                        self.plan_source_input = self.sample_plan_yaml();
+                        self.parse_active_plan();
+                    }
+                    if ui
+                        .button("Clear")
+                        .ghost()
+                        .small()
+                        .disabled(self.plan_source_input.is_empty() || self.plan_transforming)
+                        .clicked()
+                    {
+                        self.plan_source_input.clear();
+                        self.parsed_plan = None;
+                        self.plan_parse_error = None;
+                    }
+                });
+            });
+
+            ui.textarea(&mut self.plan_source_input)
+                .mono()
+                .multiline(16)
+                .w_fill()
+                .placeholder(
+                    "Write your test plan in plain English or French (e.g. 'Test login as manager, create an invoice with RECETTE- prefix, and verify totals'), paste notes, or enter YAML/JSON...",
+                );
+
+            ui.row().w_fill().justify_between().items_center().children(|ui| {
+                ui.row().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button("Transform with AI")
+                        .icon(IconName::Sparkle)
+                        .primary()
+                        .disabled(self.plan_transforming)
+                        .clicked()
+                    {
+                        self.transform_plan_with_llm();
+                    }
+                    if ui
+                        .button("Parse & Materialize")
+                        .icon(IconName::Check)
+                        .outline()
+                        .disabled(self.plan_transforming)
+                        .clicked()
+                    {
+                        self.parse_active_plan();
+                    }
+                });
+
+                if self.plan_transforming {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.spinner();
+                        ui.text("Formatting & structuring plan with LLM...")
+                            .text_sm()
+                            .muted();
+                    });
                 }
             });
+
             if let Some(err) = &self.plan_parse_error {
-                ui.text(format_args!("Parse error: {err}")).text_sm();
+                ui.alert(err).danger().title("Plan Error");
             }
         });
 
         if let Some(plan) = &self.parsed_plan {
-            ui.column().w_fill().p(12).gap(6).children(|ui| {
-                ui.row().gap(8).items_center().children(|ui| {
-                    ui.text(truncate_display(&plan.suite.name, 64))
-                        .font_semibold();
-                    ui.badge(&plan.suite.language);
+            ui.card().w_fill().p(14).gap(10).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::ClipboardCheck)
+                            .size(18)
+                            .text_color(theme.success);
+                        ui.text(truncate_display(&plan.suite.name, 64))
+                            .font_semibold();
+                        ui.badge(&plan.suite.language).primary();
+                    });
+                    ui.row().gap(6).items_center().children(|ui| {
+                        ui.badge(format_args!("{} vars", plan.variables.len()));
+                        ui.badge(format_args!("{} roles", plan.accounts.len()));
+                        ui.badge(format_args!("{} scenarios", plan.scenarios.len()))
+                            .success();
+                    });
                 });
-                ui.text(format_args!(
-                    "Base URL: {} · Variables: {} · Roles: {} · Scenarios: {}",
-                    truncate_display(&plan.suite.base_url, 64),
-                    plan.variables.len(),
-                    plan.accounts.len(),
-                    plan.scenarios.len()
-                ))
-                .text_sm()
-                .muted();
 
-                for (role_key, spec) in &plan.accounts {
-                    ui.text(format_args!(
-                        "Role [{role_key}]: {} ({}) [{}]",
-                        truncate_display(&spec.role, 32),
-                        truncate_display(&spec.email, 48),
-                        spec.login_mode
-                    ))
-                    .text_sm();
-                }
-
-                for scen in plan.scenarios.iter().take(30) {
-                    ui.text(format_args!(
-                        "[{}] {} — {}",
-                        scen.id,
-                        truncate_display(&scen.module, 32),
-                        truncate_display(&scen.title, 72)
-                    ))
-                    .text_sm();
-                }
+                ui.text(format_args!("Base URL: {}", plan.suite.base_url))
+                    .text_sm()
+                    .muted()
+                    .mono();
             });
+
+            if !plan.variables.is_empty() {
+                ui.card().w_fill().p(14).gap(8).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::KeyValue)
+                            .size(16)
+                            .text_color(theme.accent);
+                        ui.text("Resolved Variables").font_semibold();
+                    });
+                    for (key, val) in &plan.variables {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.kbd(key);
+                            ui.text("=").text_sm().muted();
+                            ui.text(val.to_string()).text_sm().mono();
+                        });
+                    }
+                });
+            }
+
+            if !plan.accounts.is_empty() {
+                ui.card().w_fill().p(14).gap(8).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Users)
+                            .size(16)
+                            .text_color(theme.accent);
+                        ui.text("Roles & Accounts").font_semibold();
+                    });
+                    for (role_key, spec) in &plan.accounts {
+                        ui.row().w_fill().justify_between().items_center().children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.badge(role_key).primary();
+                                ui.text(truncate_display(&spec.role, 32)).font_medium();
+                                ui.text(truncate_display(&spec.email, 48))
+                                    .text_sm()
+                                    .muted()
+                                    .mono();
+                            });
+                            if !spec.login_mode.trim().is_empty() {
+                                ui.badge(&spec.login_mode);
+                            }
+                        });
+                    }
+                });
+            }
+
+            ui.row().gap(8).items_center().children(|ui| {
+                ui.icon(IconName::Layers)
+                    .size(16)
+                    .text_color(theme.accent);
+                ui.text("Materialized Scenarios").font_semibold();
+                ui.badge(plan.scenarios.len()).primary();
+            });
+
+            for scen in plan.scenarios.iter().take(30) {
+                ui.card().w_fill().p(12).gap(8).children(|ui| {
+                    ui.row().w_fill().justify_between().items_center().children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.badge(&scen.id).primary();
+                            ui.badge(&scen.module);
+                            ui.text(truncate_display(&scen.title, 72))
+                                .font_semibold();
+                        });
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if let Some(account) = &scen.account {
+                                ui.badge(account).icon(IconName::User);
+                            }
+                            if scen.capture_screenshot {
+                                ui.badge("Screenshot")
+                                    .success()
+                                    .icon(IconName::Camera);
+                            }
+                        });
+                    });
+
+                    if !scen.routes.is_empty() {
+                        ui.text(format_args!("Routes: {}", scen.routes.join(" · ")))
+                            .text_sm()
+                            .muted()
+                            .mono();
+                    }
+
+                    if !scen.steps.is_empty() {
+                        ui.column().gap(2).children(|ui| {
+                            for (idx, step) in scen.steps.iter().enumerate() {
+                                ui.text(format_args!("{}. {}", idx + 1, step)).text_sm();
+                            }
+                        });
+                    }
+
+                    if !scen.cross_checks.is_empty() {
+                        ui.column().gap(2).children(|ui| {
+                            ui.text("Cross-checks:").text_sm().muted().font_medium();
+                            for check in &scen.cross_checks {
+                                ui.text(format_args!("✓ {check}")).text_sm().muted();
+                            }
+                        });
+                    }
+                });
+            }
         } else {
-            ui.text("No parsed test plan yet. Paste a YAML/JSON suite above to preview resolved variables and scenarios.")
-                .text_sm()
-                .muted();
+            ui.empty("No test plan materialized yet")
+                .icon(IconName::FileCode)
+                .description(
+                    "Write natural language instructions or paste YAML/JSON in the editor above, then click Transform with AI or Parse & Materialize.",
+                );
         }
     }
 
@@ -820,6 +1289,7 @@ impl RecettePilotApp {
 impl App for RecettePilotApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.drain_runner_events();
+        self.drain_plan_transform_events();
         ui.row().w_fill().h_fill().children(|ui| {
             self.render_sidebar(ui);
 

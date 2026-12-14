@@ -90,6 +90,10 @@ impl TestPlan {
         }
     }
 
+    pub fn to_yaml(&self) -> Result<String, PlanError> {
+        serde_yaml::to_string(self).map_err(|e| PlanError::Yaml(e.to_string()))
+    }
+
     pub fn resolve_variables(&self, overrides: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         let mut resolved = BTreeMap::new();
         for (key, value) in &self.variables {
@@ -171,5 +175,50 @@ fn json_value_to_string(val: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_yaml_round_trips_through_parse_yaml() {
+        let mut variables = BTreeMap::new();
+        variables.insert("RUN_PREFIX".to_string(), serde_json::json!("RECETTE-"));
+
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            "admin".to_string(),
+            AccountSpec {
+                role: "Admin".to_string(),
+                email: "admin@example.test".to_string(),
+                login_mode: "form".to_string(),
+            },
+        );
+
+        let plan = TestPlan {
+            suite: SuiteMeta {
+                name: "Smoke Suite".to_string(),
+                base_url: "https://example.test".to_string(),
+                language: "en".to_string(),
+            },
+            variables,
+            accounts,
+            scenarios: vec![ScenarioSpec {
+                id: "SC-01".to_string(),
+                module: "Auth".to_string(),
+                title: "Sign in with {{RUN_PREFIX}}user".to_string(),
+                account: Some("admin".to_string()),
+                routes: vec!["/login".to_string()],
+                steps: vec!["Fill credentials".to_string(), "Submit form".to_string()],
+                cross_checks: vec!["Dashboard renders".to_string()],
+                capture_screenshot: true,
+            }],
+        };
+
+        let yaml = plan.to_yaml().expect("serialize plan to YAML");
+        let reparsed = TestPlan::parse_yaml(&yaml).expect("parse serialized YAML");
+        assert_eq!(reparsed, plan);
     }
 }
