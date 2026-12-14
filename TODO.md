@@ -70,16 +70,16 @@ Phased implementation checklist to take **RecettePilot** from empty repo to a pr
 
 ## Phase 4 — Dual Report Exporter (`.md` & `.docx`)
 
-- [ ] Implement internal technical Markdown exporter (`recette-e2e-<project>.md`) with full trace tables and evidence links
-- [ ] Implement client-facing Word (`.docx`) generator in Rust (`docx-rs`) following `docs/report-spec.md`:
-  - [ ] Cover metadata block & Executive KPI summary table (`Total`, `Conformes`, `Anomalies`, `Bloquant`)
-  - [ ] Test Data Registry summary table
-  - [ ] Module-grouped scenario results with color-coded status cells
-  - [ ] Embedded PNG screenshots with `Figure N` captions
-  - [ ] Severity-grouped Anomalies section
-  - [ ] Separate **Change Requests & Product Questions** section
-- [ ] Implement automated **Sanitization Validator** before saving `.docx` (fail if any internal path, replay token, or automation jargon appears in exported paragraphs/tables)
-- [ ] Audit keychain storage, SQLite queries, and `.docx` sanitization rules with `review-security` and `review-bugbot`
+- [x] Implement internal technical Markdown exporter (`recette-e2e-<project>.md`) with full trace tables and evidence links
+- [x] Implement client-facing Word (`.docx`) generator in Rust (`docx-rs`) following `docs/report-spec.md`:
+  - [x] Cover metadata block & Executive KPI summary table (`Total`, `Conformes`, `Anomalies`, `Bloquant`)
+  - [x] Test Data Registry summary table
+  - [x] Module-grouped scenario results with color-coded status cells
+  - [x] Embedded PNG screenshots with `Figure N` captions
+  - [x] Severity-grouped Anomalies section
+  - [x] Separate **Change Requests & Product Questions** section
+- [x] Implement automated **Sanitization Validator** before saving `.docx` (fail if any internal path, replay token, or automation jargon appears in exported paragraphs/tables)
+- [x] Audit keychain storage, SQLite queries, and `.docx` sanitization rules with `review-security` and `review-bugbot`
 
 ---
 

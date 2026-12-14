@@ -8,3 +8,9 @@ license.workspace = true
 [dependencies]
 recette-core.workspace = true
 thiserror.workspace = true
+docx-rs.workspace = true
+chrono.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
