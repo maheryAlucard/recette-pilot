@@ -58,13 +58,13 @@ Phased implementation checklist to take **RecettePilot** from empty repo to a pr
 
 ## Phase 3 — Test Plans, Variables, Multi-Role & Replay
 
-- [ ] Implement YAML/JSON test plan parser matching `docs/test-plan-schema.md`
-- [ ] Implement variable substitution (`{{RUN_PREFIX}}`, `{{MAGASIN_NAME}}`, custom run variables)
-- [ ] Support **Living Test Data Registry** (track created entity IDs, document numbers, before/after stock & financial balances across scenarios)
-- [ ] Add multi-role session switching (clean logout -> login as next role, or isolated browser contexts per role)
-- [ ] Implement deterministic **Replay Mode** (re-run recorded action sequences without LLM calls, falling back to AI only if a selector changed)
-- [ ] Add run-to-run diff view (compare scenario pass/fail status and newly fixed or regressed anomalies)
-- [ ] Polish CPUI workflows and stress-test edge cases (long entity names, huge trace tables, empty states) using `impeccable`, `emil-design-eng`, `apple-design`, `break-ui`, `animate`, and `remove-animations`
+- [x] Implement YAML/JSON test plan parser matching `docs/test-plan-schema.md`
+- [x] Implement variable substitution (`{{RUN_PREFIX}}`, `{{MAGASIN_NAME}}`, custom run variables)
+- [x] Support **Living Test Data Registry** (track created entity IDs, document numbers, before/after stock & financial balances across scenarios)
+- [x] Add multi-role session switching (clean logout -> login as next role, or isolated browser contexts per role)
+- [x] Implement deterministic **Replay Mode** (re-run recorded action sequences without LLM calls, falling back to AI only if a selector changed)
+- [x] Add run-to-run diff view (compare scenario pass/fail status and newly fixed or regressed anomalies)
+- [x] Polish CPUI workflows and stress-test edge cases (long entity names, huge trace tables, empty states) using `impeccable`, `emil-design-eng`, `apple-design`, `break-ui`, `animate`, and `remove-animations`
 
 ---
 

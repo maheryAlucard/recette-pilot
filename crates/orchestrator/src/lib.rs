@@ -1,6 +1,8 @@
 pub mod executor;
 pub mod llm;
 pub mod planner;
+pub mod replay;
+pub mod session;
 
 pub use executor::{
     Executor, ExecutorOutcome, ScenarioExecutionResult, browser_tool_specs, detect_human_gate,
@@ -12,6 +14,8 @@ pub use llm::{
 pub use planner::{
     ClassifiedFinding, FindingCategory, PlannedScenario, Planner, ReplanDecision,
 };
+pub use replay::{ReplayOutcome, ReplayRunner, ReplayStep};
+pub use session::RoleSessionManager;
 
 use recette_core::RunnerEvent;
 use serde::{Deserialize, Serialize};
@@ -30,6 +34,8 @@ pub enum OrchestratorError {
     LlmApi(String),
     #[error("Invalid LLM response: {0}")]
     InvalidLlmResponse(String),
+    #[error("Unknown role '{0}'")]
+    UnknownRole(String),
     #[error("Browser driver error: {0}")]
     Browser(#[from] recette_browser::BrowserError),
 }
@@ -485,5 +491,169 @@ mod tests {
         assert_eq!(openai_resp.tool_calls.len(), 1);
         assert_eq!(openai_resp.tool_calls[0].name, "fill");
         assert_eq!(openai_resp.tool_calls[0].arguments["value"], "a@b.com");
+    }
+
+    #[test]
+    fn role_session_manager_switches_and_logs_out_cleanly() {
+        let mut accounts = std::collections::BTreeMap::new();
+        accounts.insert(
+            "gerant".to_string(),
+            recette_core::AccountSpec {
+                role: "Gérant".to_string(),
+                email: "gerant@magasin.mg".to_string(),
+                login_mode: "test_account_button".to_string(),
+            },
+        );
+        accounts.insert(
+            "magasinier".to_string(),
+            recette_core::AccountSpec {
+                role: "Magasinier".to_string(),
+                email: "magasinier@magasin.mg".to_string(),
+                login_mode: "email_password".to_string(),
+            },
+        );
+
+        let mut mgr = RoleSessionManager::new(accounts);
+        let mut driver = MockBrowserDriver::new(sample_snapshot("Login"));
+
+        assert!(mgr.switch_role("gerant", "https://example.test", &mut driver).unwrap());
+        assert!(!mgr.switch_role("gerant", "https://example.test", &mut driver).unwrap());
+        assert!(mgr.switch_role("magasinier", "https://example.test", &mut driver).unwrap());
+
+        assert_eq!(mgr.active_role(), Some("magasinier"));
+        assert_eq!(
+            driver.actions,
+            vec![
+                "navigate:https://example.test/login",
+                "click:Gérant",
+                "navigate:https://example.test/logout",
+                "navigate:https://example.test/login",
+                "fill:email=magasinier@magasin.mg",
+                "press:Enter",
+            ]
+        );
+    }
+
+    struct FailingClickDriver {
+        inner: MockBrowserDriver,
+    }
+
+    impl BrowserDriver for FailingClickDriver {
+        fn navigate(&mut self, url: &str) -> Result<PageSnapshot, BrowserError> {
+            self.inner.navigate(url)
+        }
+        fn snapshot(&mut self) -> Result<PageSnapshot, BrowserError> {
+            self.inner.snapshot()
+        }
+        fn click(&mut self, _target: &str) -> Result<PageSnapshot, BrowserError> {
+            Err(BrowserError::ActionFailed("Selector changed".to_string()))
+        }
+        fn fill(&mut self, target: &str, value: &str) -> Result<PageSnapshot, BrowserError> {
+            self.inner.fill(target, value)
+        }
+        fn select(&mut self, target: &str, option: &str) -> Result<PageSnapshot, BrowserError> {
+            self.inner.select(target, option)
+        }
+        fn press(&mut self, key: &str) -> Result<PageSnapshot, BrowserError> {
+            self.inner.press(key)
+        }
+        fn wait_for(&mut self, condition: &str) -> Result<(), BrowserError> {
+            self.inner.wait_for(condition)
+        }
+        fn reload(&mut self) -> Result<PageSnapshot, BrowserError> {
+            self.inner.reload()
+        }
+        fn screenshot(&mut self, label: &str) -> Result<String, BrowserError> {
+            self.inner.screenshot(label)
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_runner_runs_deterministically_and_falls_back_to_ai_on_selector_failure() {
+        let runner = ReplayRunner::default();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("RUN_PREFIX".to_string(), "R2-".to_string());
+
+        let steps = vec![
+            ReplayStep {
+                index: 1,
+                action: "navigate".to_string(),
+                target: Some("https://example.test/create".to_string()),
+                value: None,
+            },
+            ReplayStep {
+                index: 2,
+                action: "fill".to_string(),
+                target: Some("invoice_no".to_string()),
+                value: Some("{{RUN_PREFIX}}T08".to_string()),
+            },
+        ];
+
+        let mut driver = MockBrowserDriver::new(sample_snapshot("Create"));
+        let res = runner
+            .replay_scenario(
+                Uuid::new_v4(),
+                "T08",
+                "Create invoice",
+                &steps,
+                &vars,
+                &mut driver,
+                None,
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, ReplayOutcome::ReplayedDeterministically { steps_executed: 2 });
+        assert_eq!(driver.actions[1], "fill:invoice_no=R2-T08");
+
+        // Now trigger selector failure and verify AI fallback is used
+        let failing_steps = vec![
+            ReplayStep {
+                index: 1,
+                action: "navigate".to_string(),
+                target: Some("https://example.test/create".to_string()),
+                value: None,
+            },
+            ReplayStep {
+                index: 2,
+                action: "click".to_string(),
+                target: Some("OldSubmitBtn".to_string()),
+                value: None,
+            },
+        ];
+        let mut failing_driver = FailingClickDriver {
+            inner: MockBrowserDriver::new(sample_snapshot("Create")),
+        };
+        let fallback_llm = MockLlmClient::new(vec![LlmResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                name: "complete_scenario".to_string(),
+                arguments: json!({"summary": "Recovered via new selector"}),
+            }],
+        }]);
+
+        let fallback_res = runner
+            .replay_scenario(
+                Uuid::new_v4(),
+                "T08",
+                "Create invoice",
+                &failing_steps,
+                &vars,
+                &mut failing_driver,
+                Some(&fallback_llm),
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_res,
+            ReplayOutcome::ReplayedWithAiFallback {
+                deterministic_steps: 1,
+                fallback_outcome: ExecutorOutcome::Completed {
+                    summary: "Recovered via new selector".to_string(),
+                },
+            }
+        );
     }
 }

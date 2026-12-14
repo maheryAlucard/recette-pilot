@@ -1,10 +1,23 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use cpui::{App, Options, Ui};
-use recette_core::{Account, HttpErrorFact, NewProject, Project, RunnerEvent};
+use recette_core::{
+    Account, DiffChange, HttpErrorFact, NewProject, Project, RunDiff, RunnerEvent, TestPlan,
+};
 use recette_storage::{KeyringSecretStore, SecretStore, Storage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+fn truncate_display(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
 
 const DB_RELATIVE_PATH: &str = "data/recettepilot.db";
 
@@ -91,6 +104,12 @@ struct RecettePilotApp {
 
     // Live Runner stream state
     live_runner: LiveRunnerState,
+
+    // Test Plans & Run Diff state
+    plan_source_input: String,
+    parsed_plan: Option<TestPlan>,
+    plan_parse_error: Option<String>,
+    latest_run_diff: Option<RunDiff>,
 }
 
 impl RecettePilotApp {
@@ -113,6 +132,10 @@ impl RecettePilotApp {
             status_message: None,
             error_message: None,
             live_runner: LiveRunnerState::default(),
+            plan_source_input: String::new(),
+            parsed_plan: None,
+            plan_parse_error: None,
+            latest_run_diff: None,
         };
 
         match Storage::open(&db_path) {
@@ -460,23 +483,102 @@ impl RecettePilotApp {
         }
     }
 
-    fn render_test_plans_view(&self, ui: &mut Ui<'_>) {
+    fn parse_active_plan(&mut self) {
+        self.plan_parse_error = None;
+        match TestPlan::parse_auto(&self.plan_source_input) {
+            Ok(plan) => {
+                let mut overrides = BTreeMap::new();
+                if let Some(project) = self.selected_project()
+                    && !project.run_prefix.trim().is_empty()
+                {
+                    overrides.insert("RUN_PREFIX".to_string(), project.run_prefix.clone());
+                }
+                self.parsed_plan = Some(plan.materialize(&overrides));
+            }
+            Err(err) => {
+                self.parsed_plan = None;
+                self.plan_parse_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn render_test_plans_view(&mut self, ui: &mut Ui<'_>) {
         ui.heading("Test Plans");
-        ui.text("Declarative YAML suites, variables, and multi-role RBAC accounts.")
+        ui.text("Declarative YAML/JSON suites, {{VAR}} substitution, and multi-role RBAC accounts.")
             .muted();
 
         if let Some(project) = self.selected_project() {
             ui.text(format_args!(
-                "Active Project: {} ({}) — {} configured role accounts",
-                project.name,
-                project.base_url,
-                self.accounts.len()
-            ));
-            ui.text("YAML suite parser, {{RUN_PREFIX}} substitution, and deterministic replay arrive in Phase 3.")
+                "Active Project: {} ({}) — {} configured role accounts · prefix {}",
+                truncate_display(&project.name, 48),
+                truncate_display(&project.base_url, 60),
+                self.accounts.len(),
+                project.run_prefix
+            ))
+            .text_sm();
+        } else {
+            ui.text("Select or create a project first to bind RUN_PREFIX overrides.")
+                .muted();
+        }
+
+        ui.column().w_fill().p(12).gap(8).children(|ui| {
+            ui.text("Load & Materialize YAML / JSON Test Plan")
+                .font_semibold();
+            ui.field("Test Plan Source (YAML or JSON)").children(|ui| {
+                ui.text_input(&mut self.plan_source_input)
+                    .placeholder("Paste YAML or JSON test plan...")
+                    .response()
+            });
+            ui.row().gap(8).children(|ui| {
+                if ui.button("Parse & Materialize Plan").primary().clicked() {
+                    self.parse_active_plan();
+                }
+            });
+            if let Some(err) = &self.plan_parse_error {
+                ui.text(format_args!("Parse error: {err}")).text_sm();
+            }
+        });
+
+        if let Some(plan) = &self.parsed_plan {
+            ui.column().w_fill().p(12).gap(6).children(|ui| {
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.text(truncate_display(&plan.suite.name, 64))
+                        .font_semibold();
+                    ui.badge(&plan.suite.language);
+                });
+                ui.text(format_args!(
+                    "Base URL: {} · Variables: {} · Roles: {} · Scenarios: {}",
+                    truncate_display(&plan.suite.base_url, 64),
+                    plan.variables.len(),
+                    plan.accounts.len(),
+                    plan.scenarios.len()
+                ))
                 .text_sm()
                 .muted();
+
+                for (role_key, spec) in &plan.accounts {
+                    ui.text(format_args!(
+                        "Role [{role_key}]: {} ({}) [{}]",
+                        truncate_display(&spec.role, 32),
+                        truncate_display(&spec.email, 48),
+                        spec.login_mode
+                    ))
+                    .text_sm();
+                }
+
+                for scen in plan.scenarios.iter().take(30) {
+                    ui.text(format_args!(
+                        "[{}] {} — {}",
+                        scen.id,
+                        truncate_display(&scen.module, 32),
+                        truncate_display(&scen.title, 72)
+                    ))
+                    .text_sm();
+                }
+            });
         } else {
-            ui.text("Select or create a project first to manage test plans.")
+            ui.text("No parsed test plan yet. Paste a YAML/JSON suite above to preview resolved variables and scenarios.")
+                .text_sm()
                 .muted();
         }
     }
@@ -591,7 +693,7 @@ impl RecettePilotApp {
                         .muted();
                 } else {
                     for line in self.live_runner.step_traces.iter().rev().take(25).rev() {
-                        ui.text(line).text_sm();
+                        ui.text(truncate_display(line, 140)).text_sm();
                     }
                 }
             });
@@ -615,7 +717,8 @@ impl RecettePilotApp {
                         .text_sm();
                 }
                 for (cat, title) in &self.live_runner.findings {
-                    ui.text(format_args!("[{cat}] {title}")).text_sm();
+                    ui.text(format_args!("[{cat}] {}", truncate_display(title, 100)))
+                        .text_sm();
                 }
             });
         });
@@ -625,6 +728,44 @@ impl RecettePilotApp {
         ui.heading("Reports");
         ui.text("Dual export: Internal Technical Recette (.md) and Client-Ready Word Report (.docx).")
             .muted();
+
+        ui.column().w_fill().p(12).gap(6).children(|ui| {
+            ui.text("Run-to-Run Diff").font_semibold();
+            if let Some(diff) = &self.latest_run_diff {
+                ui.text(format_args!(
+                    "Baseline {} -> Current {} · {} scenarios · Fixed: {} · Regressed: {} · Persistent: {}",
+                    diff.baseline_run_id,
+                    diff.current_run_id,
+                    diff.scenario_diffs.len(),
+                    diff.newly_fixed_anomalies.len(),
+                    diff.regressed_anomalies.len(),
+                    diff.persistent_anomalies.len()
+                ))
+                .text_sm();
+
+                for sd in diff.scenario_diffs.iter().take(25) {
+                    let change_label = match sd.change {
+                        DiffChange::Regressed => "REGRESSED",
+                        DiffChange::Fixed => "FIXED",
+                        DiffChange::Added => "ADDED",
+                        DiffChange::Removed => "REMOVED",
+                        DiffChange::Unchanged => "UNCHANGED",
+                    };
+                    ui.text(format_args!(
+                        "[{}] {}: {} -> {}",
+                        change_label,
+                        sd.scenario_id,
+                        sd.baseline_status.as_deref().unwrap_or("-"),
+                        sd.current_status.as_deref().unwrap_or("-")
+                    ))
+                    .text_sm();
+                }
+            } else {
+                ui.text("No run comparison loaded yet. Complete at least two runs to compare scenario status and anomaly deltas.")
+                    .text_sm()
+                    .muted();
+            }
+        });
 
         ui.column().w_fill().p(12).gap(6).children(|ui| {
             ui.text("Mandatory Sanitization Gate Active").font_semibold();
