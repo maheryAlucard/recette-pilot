@@ -1,12 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc as std_mpsc};
 
 use cpui::{App, IconName, Options, Style, Tone, Ui};
+use recette_browser::{BrowserDriver, PlaywrightSidecarDriver, SidecarConfig};
 use recette_core::{
-    Account, DiffChange, HttpErrorFact, NewProject, Project, RunDiff, RunnerEvent, TestPlan,
+    Account, DiffChange, HttpErrorFact, NewProject, Project, RunDiff, RunStatus, RunnerEvent,
+    ScenarioSpec, TestPlan,
 };
-use recette_orchestrator::{GeminiClient, OpenAiCompatibleClient, Planner};
+use recette_orchestrator::{
+    Executor, ExecutorOutcome, GeminiClient, OpenAiCompatibleClient, Planner, RoleSessionManager,
+};
 use recette_storage::{KeyringSecretStore, SecretStore, Storage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -68,6 +73,13 @@ impl NavTab {
 struct LiveRunnerState {
     runner_rx: Option<mpsc::Receiver<RunnerEvent>>,
     active_run_id: Option<Uuid>,
+    is_running: bool,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    headless: bool,
+    record_video: bool,
+    selected_scenario_ids: BTreeSet<String>,
+    scenario_statuses: BTreeMap<String, String>,
+    current_scenario_id: Option<String>,
     run_status: String,
     step_traces: Vec<String>,
     http_errors: Vec<HttpErrorFact>,
@@ -82,6 +94,13 @@ impl Default for LiveRunnerState {
         Self {
             runner_rx: None,
             active_run_id: None,
+            is_running: false,
+            cancel_flag: None,
+            headless: false,
+            record_video: false,
+            selected_scenario_ids: BTreeSet::new(),
+            scenario_statuses: BTreeMap::new(),
+            current_scenario_id: None,
             run_status: "Idle".to_string(),
             step_traces: Vec::new(),
             http_errors: Vec::new(),
@@ -920,6 +939,9 @@ impl RecettePilotApp {
             }
         });
 
+        let mut quick_run_all = false;
+        let mut quick_run_single: Option<String> = None;
+
         if let Some(plan) = &self.parsed_plan {
             ui.card().w_fill().p(14).gap(10).children(|ui| {
                 ui.row().w_fill().justify_between().items_center().children(|ui| {
@@ -936,6 +958,16 @@ impl RecettePilotApp {
                         ui.badge(format_args!("{} roles", plan.accounts.len()));
                         ui.badge(format_args!("{} scenarios", plan.scenarios.len()))
                             .success();
+                        if ui
+                            .button("Run All in Live Runner")
+                            .icon(IconName::Play)
+                            .primary()
+                            .small()
+                            .disabled(self.live_runner.is_running || plan.scenarios.is_empty())
+                            .clicked()
+                        {
+                            quick_run_all = true;
+                        }
                     });
                 });
 
@@ -1015,6 +1047,16 @@ impl RecettePilotApp {
                                     .success()
                                     .icon(IconName::Camera);
                             }
+                            if ui
+                                .button("Play")
+                                .icon(IconName::Play)
+                                .outline()
+                                .small()
+                                .disabled(self.live_runner.is_running)
+                                .clicked()
+                            {
+                                quick_run_single = Some(scen.id.clone());
+                            }
                         });
                     });
 
@@ -1050,6 +1092,469 @@ impl RecettePilotApp {
                     "Write natural language instructions or paste YAML/JSON in the editor above, then click Transform with AI or Parse & Materialize.",
                 );
         }
+
+        if quick_run_all {
+            self.active_tab = NavTab::LiveRunner;
+            self.start_live_run(None);
+        } else if let Some(scen_id) = quick_run_single {
+            self.active_tab = NavTab::LiveRunner;
+            self.start_live_run(Some(vec![scen_id]));
+        }
+    }
+
+    fn stop_live_run(&mut self) {
+        if let Some(flag) = &self.live_runner.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+            self.live_runner.run_status = "Stopping...".to_string();
+        }
+    }
+
+    fn clear_live_runner_output(&mut self) {
+        if self.live_runner.is_running {
+            return;
+        }
+        self.live_runner.active_run_id = None;
+        self.live_runner.run_status = "Idle".to_string();
+        self.live_runner.step_traces.clear();
+        self.live_runner.http_errors.clear();
+        self.live_runner.screenshots.clear();
+        self.live_runner.findings.clear();
+        self.live_runner.human_pause_reason = None;
+        self.live_runner.logs.clear();
+        self.live_runner.scenario_statuses.clear();
+        self.live_runner.current_scenario_id = None;
+    }
+
+    fn start_live_run(&mut self, scenario_filter: Option<Vec<String>>) {
+        if self.live_runner.is_running {
+            return;
+        }
+        self.error_message = None;
+        self.status_message = None;
+
+        let Some(plan) = self.parsed_plan.clone() else {
+            self.error_message =
+                Some("No test plan loaded. Load or generate a test plan first.".to_string());
+            return;
+        };
+
+        let scenarios: Vec<ScenarioSpec> = match scenario_filter {
+            Some(ids) => plan
+                .scenarios
+                .iter()
+                .filter(|s| ids.iter().any(|id| id == &s.id))
+                .cloned()
+                .collect(),
+            None => plan.scenarios.clone(),
+        };
+
+        if scenarios.is_empty() {
+            self.error_message = Some("No scenarios selected to run.".to_string());
+            return;
+        }
+
+        let provider_id = self.current_provider_id();
+        let api_key = match self.secrets.get_api_key(provider_id) {
+            Ok(Some(key)) if !key.trim().is_empty() => key,
+            Ok(_) => {
+                self.error_message = Some(format!(
+                    "No API key configured for '{provider_id}'. Open Settings and save your API key in the OS keychain."
+                ));
+                return;
+            }
+            Err(err) => {
+                self.error_message = Some(format!("Failed to read API key from keychain: {err}"));
+                return;
+            }
+        };
+
+        let base_url = if !plan.suite.base_url.trim().is_empty() {
+            plan.suite.base_url.trim().to_string()
+        } else if let Some(project) = self.selected_project() {
+            project.base_url.trim().to_string()
+        } else {
+            String::new()
+        };
+
+        if base_url.is_empty() {
+            self.error_message = Some(
+                "No Base URL specified in the test plan or active project.".to_string(),
+            );
+            return;
+        }
+
+        let run_id = Uuid::new_v4();
+        let project_id = self.selected_project_id.unwrap_or_else(Uuid::nil);
+        let provider_idx = self.provider_idx;
+        let headless = self.live_runner.headless;
+        let record_video = self.live_runner.record_video;
+        let accounts = plan.accounts.clone();
+
+        let (tx, rx) = mpsc::channel::<RunnerEvent>(256);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        self.live_runner.runner_rx = Some(rx);
+        self.live_runner.active_run_id = Some(run_id);
+        self.live_runner.is_running = true;
+        self.live_runner.cancel_flag = Some(Arc::clone(&cancel_flag));
+        self.live_runner.run_status = "Starting...".to_string();
+        self.live_runner.step_traces.clear();
+        self.live_runner.http_errors.clear();
+        self.live_runner.screenshots.clear();
+        self.live_runner.findings.clear();
+        self.live_runner.human_pause_reason = None;
+        self.live_runner.logs.clear();
+        self.live_runner.scenario_statuses.clear();
+        self.live_runner.current_scenario_id = None;
+        for scen in &scenarios {
+            self.live_runner
+                .scenario_statuses
+                .insert(scen.id.clone(), "Pending".to_string());
+        }
+
+        std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+
+            rt.block_on(async move {
+                let _ = tx
+                    .send(RunnerEvent::RunStarted {
+                        run_id,
+                        project_id,
+                    })
+                    .await;
+
+                let mut config = SidecarConfig::new(
+                    PathBuf::from("sidecar/driver.mjs"),
+                    PathBuf::from("data/evidence").join(run_id.to_string()),
+                );
+                config.headless = headless;
+                config.record_video = record_video;
+
+                let _ = tx
+                    .send(RunnerEvent::Log {
+                        level: "info".to_string(),
+                        message: format!(
+                            "Launching Playwright browser (headless={headless}, video={record_video})..."
+                        ),
+                    })
+                    .await;
+
+                let mut driver = match PlaywrightSidecarDriver::start(config) {
+                    Ok(driver) => driver,
+                    Err(err) => {
+                        let _ = tx
+                            .send(RunnerEvent::Log {
+                                level: "error".to_string(),
+                                message: format!("Failed to start browser sidecar: {err}"),
+                            })
+                            .await;
+                        let _ = tx
+                            .send(RunnerEvent::RunCompleted {
+                                run_id,
+                                status: RunStatus::Failed,
+                            })
+                            .await;
+                        return;
+                    }
+                };
+
+                let client_box: Box<dyn recette_orchestrator::LlmClient> = match provider_idx {
+                    1 => match OpenAiCompatibleClient::new(api_key, "gpt-4o-mini", None) {
+                        Ok(c) => Box::new(c),
+                        Err(err) => {
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "error".to_string(),
+                                    message: format!("Failed to initialize OpenAI client: {err}"),
+                                })
+                                .await;
+                            let _ = driver.close();
+                            let _ = tx
+                                .send(RunnerEvent::RunCompleted {
+                                    run_id,
+                                    status: RunStatus::Failed,
+                                })
+                                .await;
+                            return;
+                        }
+                    },
+                    _ => match GeminiClient::new(api_key, "gemini-4-hydrogen") {
+                        Ok(c) => Box::new(c),
+                        Err(err) => {
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "error".to_string(),
+                                    message: format!("Failed to initialize Gemini client: {err}"),
+                                })
+                                .await;
+                            let _ = driver.close();
+                            let _ = tx
+                                .send(RunnerEvent::RunCompleted {
+                                    run_id,
+                                    status: RunStatus::Failed,
+                                })
+                                .await;
+                            return;
+                        }
+                    },
+                };
+
+                let mut session_mgr = RoleSessionManager::new(accounts.clone());
+                let executor = Executor::new(25, 3);
+                let mut passed = 0usize;
+                let mut failed = 0usize;
+                let mut paused = 0usize;
+                let mut aborted = false;
+                let mut reported_http_errors = 0usize;
+
+                for (idx, scen) in scenarios.iter().enumerate() {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        aborted = true;
+                        for rem in &scenarios[idx..] {
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "warn".to_string(),
+                                    message: format!("[SCENARIO_STATUS:{}:Aborted]", rem.id),
+                                })
+                                .await;
+                        }
+                        break;
+                    }
+
+                    let _ = tx
+                        .send(RunnerEvent::Log {
+                            level: "info".to_string(),
+                            message: format!("[SCENARIO_STATUS:{}:Running]", scen.id),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(RunnerEvent::Log {
+                            level: "info".to_string(),
+                            message: format!("Starting scenario {} — {}", scen.id, scen.title),
+                        })
+                        .await;
+
+                    if let Some(role_key) = &scen.account
+                        && accounts.contains_key(role_key)
+                        && let Err(err) = session_mgr.switch_role(role_key, &base_url, &mut driver)
+                    {
+                        let _ = tx
+                            .send(RunnerEvent::Log {
+                                level: "warn".to_string(),
+                                message: format!(
+                                    "Role switch to '{role_key}' for {} failed: {err}",
+                                    scen.id
+                                ),
+                            })
+                            .await;
+                    }
+
+                    let target_url = if let Some(first_route) = scen.routes.first() {
+                        if first_route.starts_with("http://")
+                            || first_route.starts_with("https://")
+                        {
+                            first_route.clone()
+                        } else {
+                            let clean_base = base_url.trim_end_matches('/');
+                            let clean_route = if first_route.starts_with('/') {
+                                first_route.clone()
+                            } else {
+                                format!("/{first_route}")
+                            };
+                            format!("{clean_base}{clean_route}")
+                        }
+                    } else {
+                        base_url.clone()
+                    };
+
+                    if let Err(err) = driver.navigate(&target_url) {
+                        failed += 1;
+                        let _ = tx
+                            .send(RunnerEvent::Log {
+                                level: "error".to_string(),
+                                message: format!("[SCENARIO_STATUS:{}:Failed]", scen.id),
+                            })
+                            .await;
+                        let _ = tx
+                            .send(RunnerEvent::Log {
+                                level: "error".to_string(),
+                                message: format!(
+                                    "Initial navigation to '{target_url}' failed for {}: {err}",
+                                    scen.id
+                                ),
+                            })
+                            .await;
+                        continue;
+                    }
+
+                    let mut objective_parts = vec![format!("Title: {}", scen.title)];
+                    if !scen.routes.is_empty() {
+                        objective_parts.push(format!("Routes: {}", scen.routes.join(", ")));
+                    }
+                    if !scen.steps.is_empty() {
+                        let steps_text = scen
+                            .steps
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| format!("{}. {}", i + 1, s))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        objective_parts.push(format!("Steps:\n{steps_text}"));
+                    }
+                    if !scen.cross_checks.is_empty() {
+                        let checks_text = scen
+                            .cross_checks
+                            .iter()
+                            .map(|c| format!("- {c}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        objective_parts.push(format!("Cross-checks:\n{checks_text}"));
+                    }
+                    let objective = objective_parts.join("\n\n");
+
+                    match executor
+                        .run_scenario(
+                            run_id,
+                            &scen.id,
+                            &objective,
+                            &mut driver,
+                            client_box.as_ref(),
+                            &tx,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            let status_label = match &res.outcome {
+                                ExecutorOutcome::Completed { summary } => {
+                                    passed += 1;
+                                    let _ = tx
+                                        .send(RunnerEvent::Log {
+                                            level: "info".to_string(),
+                                            message: format!("{} passed: {summary}", scen.id),
+                                        })
+                                        .await;
+                                    "Passed"
+                                }
+                                ExecutorOutcome::PausedForHuman { .. } => {
+                                    paused += 1;
+                                    "Paused"
+                                }
+                                ExecutorOutcome::Stalled { reason } => {
+                                    failed += 1;
+                                    let _ = tx
+                                        .send(RunnerEvent::Log {
+                                            level: "warn".to_string(),
+                                            message: format!("{} stalled: {reason}", scen.id),
+                                        })
+                                        .await;
+                                    "Stalled"
+                                }
+                                ExecutorOutcome::BudgetExhausted { max_steps } => {
+                                    failed += 1;
+                                    let _ = tx
+                                        .send(RunnerEvent::Log {
+                                            level: "warn".to_string(),
+                                            message: format!(
+                                                "{} reached step budget ({max_steps} steps)",
+                                                scen.id
+                                            ),
+                                        })
+                                        .await;
+                                    "Failed"
+                                }
+                                ExecutorOutcome::Failed { reason } => {
+                                    failed += 1;
+                                    let _ = tx
+                                        .send(RunnerEvent::Log {
+                                            level: "error".to_string(),
+                                            message: format!("{} failed: {reason}", scen.id),
+                                        })
+                                        .await;
+                                    "Failed"
+                                }
+                            };
+
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "info".to_string(),
+                                    message: format!("[SCENARIO_STATUS:{}:{status_label}]", scen.id),
+                                })
+                                .await;
+
+                            if scen.capture_screenshot && res.screenshots.is_empty()
+                                && let Ok(path) = driver.screenshot(&scen.id)
+                            {
+                                let sha256 = driver
+                                    .verified_screenshots()
+                                    .last()
+                                    .map(|s| s.sha256.clone())
+                                    .unwrap_or_default();
+                                let _ = tx
+                                    .send(RunnerEvent::ScreenshotCaptured {
+                                        run_id,
+                                        label: scen.id.clone(),
+                                        file_path: path,
+                                        sha256,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "error".to_string(),
+                                    message: format!("[SCENARIO_STATUS:{}:Failed]", scen.id),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "error".to_string(),
+                                    message: format!("Scenario {} execution error: {err}", scen.id),
+                                })
+                                .await;
+                        }
+                    }
+
+                    let facts = driver.facts();
+                    if facts.http_errors.len() > reported_http_errors {
+                        for err_fact in &facts.http_errors[reported_http_errors..] {
+                            let _ = tx
+                                .send(RunnerEvent::HttpErrorObserved {
+                                    run_id,
+                                    fact: err_fact.clone(),
+                                })
+                                .await;
+                        }
+                        reported_http_errors = facts.http_errors.len();
+                    }
+                }
+
+                let _ = driver.close();
+
+                let final_status = if aborted {
+                    RunStatus::Aborted
+                } else if failed == 0 && paused == 0 && passed > 0 {
+                    RunStatus::Passed
+                } else if passed > 0 {
+                    RunStatus::Partial
+                } else {
+                    RunStatus::Failed
+                };
+
+                let _ = tx
+                    .send(RunnerEvent::RunCompleted {
+                        run_id,
+                        status: final_status,
+                    })
+                    .await;
+            });
+        });
     }
 
     fn drain_runner_events(&mut self) {
@@ -1057,140 +1562,600 @@ impl RecettePilotApp {
             return;
         };
 
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                RunnerEvent::RunStarted { run_id, .. } => {
-                    self.live_runner.active_run_id = Some(run_id);
-                    self.live_runner.run_status = "Running".to_string();
-                    self.live_runner.step_traces.clear();
-                    self.live_runner.http_errors.clear();
-                    self.live_runner.screenshots.clear();
-                    self.live_runner.findings.clear();
-                    self.live_runner.human_pause_reason = None;
-                    self.live_runner.logs.clear();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event) => match event {
+                    RunnerEvent::RunStarted { run_id, .. } => {
+                        self.live_runner.active_run_id = Some(run_id);
+                        self.live_runner.is_running = true;
+                        self.live_runner.run_status = "Running".to_string();
+                    }
+                    RunnerEvent::StepRecorded {
+                        scenario_code,
+                        step_index,
+                        action,
+                        observed,
+                        ..
+                    } => {
+                        self.live_runner.current_scenario_id = Some(scenario_code.clone());
+                        self.live_runner
+                            .scenario_statuses
+                            .insert(scenario_code.clone(), "Running".to_string());
+                        self.live_runner.step_traces.push(format!(
+                            "[{scenario_code} #{step_index}] {action}: {observed}"
+                        ));
+                    }
+                    RunnerEvent::HttpErrorObserved { fact, .. } => {
+                        self.live_runner.http_errors.push(fact);
+                    }
+                    RunnerEvent::ScreenshotCaptured {
+                        label,
+                        file_path,
+                        sha256,
+                        ..
+                    } => {
+                        let short_hash = if sha256.len() >= 12 {
+                            &sha256[..12]
+                        } else {
+                            &sha256
+                        };
+                        self.live_runner
+                            .screenshots
+                            .push((label, format!("{file_path} ({short_hash})")));
+                    }
+                    RunnerEvent::HumanInterventionRequired {
+                        scenario_code,
+                        reason,
+                        ..
+                    } => {
+                        self.live_runner.run_status = "Paused (Human Input Required)".to_string();
+                        self.live_runner
+                            .scenario_statuses
+                            .insert(scenario_code.clone(), "Paused".to_string());
+                        self.live_runner.human_pause_reason =
+                            Some(format!("[{scenario_code}] {reason}"));
+                    }
+                    RunnerEvent::FindingRecorded {
+                        scenario_code,
+                        category,
+                        title,
+                        ..
+                    } => {
+                        self.live_runner
+                            .findings
+                            .push((category, format!("[{scenario_code}] {title}")));
+                    }
+                    RunnerEvent::RunCompleted { status, .. } => {
+                        self.live_runner.is_running = false;
+                        self.live_runner.cancel_flag = None;
+                        self.live_runner.current_scenario_id = None;
+                        self.live_runner.run_status = format!("Completed ({})", status.as_str());
+                    }
+                    RunnerEvent::Log { level, message } => {
+                        if let Some(rest) = message.strip_prefix("[SCENARIO_STATUS:")
+                            && let Some(inner) = rest.strip_suffix(']')
+                            && let Some((scen_id, status)) = inner.rsplit_once(':')
+                        {
+                            self.live_runner
+                                .scenario_statuses
+                                .insert(scen_id.to_string(), status.to_string());
+                            if status == "Running" {
+                                self.live_runner.current_scenario_id = Some(scen_id.to_string());
+                            } else if self.live_runner.current_scenario_id.as_deref()
+                                == Some(scen_id)
+                            {
+                                self.live_runner.current_scenario_id = None;
+                            }
+                        } else {
+                            self.live_runner
+                                .logs
+                                .push(format!("[{level}] {message}"));
+                        }
+                    }
+                },
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
                 }
-                RunnerEvent::StepRecorded {
-                    scenario_code,
-                    step_index,
-                    action,
-                    observed,
-                    ..
-                } => {
-                    self.live_runner.step_traces.push(format!(
-                        "[{scenario_code} #{step_index}] {action}: {observed}"
-                    ));
-                }
-                RunnerEvent::HttpErrorObserved { fact, .. } => {
-                    self.live_runner.http_errors.push(fact);
-                }
-                RunnerEvent::ScreenshotCaptured {
-                    label,
-                    file_path,
-                    sha256,
-                    ..
-                } => {
-                    let short_hash = if sha256.len() >= 12 {
-                        &sha256[..12]
-                    } else {
-                        &sha256
-                    };
-                    self.live_runner
-                        .screenshots
-                        .push((label, format!("{file_path} ({short_hash})")));
-                }
-                RunnerEvent::HumanInterventionRequired {
-                    scenario_code,
-                    reason,
-                    ..
-                } => {
-                    self.live_runner.run_status = "Paused (Human Input Required)".to_string();
-                    self.live_runner.human_pause_reason =
-                        Some(format!("[{scenario_code}] {reason}"));
-                }
-                RunnerEvent::FindingRecorded {
-                    scenario_code,
-                    category,
-                    title,
-                    ..
-                } => {
-                    self.live_runner
-                        .findings
-                        .push((category, format!("[{scenario_code}] {title}")));
-                }
-                RunnerEvent::RunCompleted { status, .. } => {
-                    self.live_runner.run_status = format!("Completed ({})", status.as_str());
-                }
-                RunnerEvent::Log { level, message } => {
-                    self.live_runner
-                        .logs
-                        .push(format!("[{level}] {message}"));
+            }
+        }
+
+        if disconnected {
+            self.live_runner.runner_rx = None;
+            if self.live_runner.is_running {
+                self.live_runner.is_running = false;
+                self.live_runner.cancel_flag = None;
+                self.live_runner.current_scenario_id = None;
+                if self.live_runner.run_status == "Running"
+                    || self.live_runner.run_status == "Starting..."
+                    || self.live_runner.run_status == "Stopping..."
+                {
+                    self.live_runner.run_status = "Stopped".to_string();
                 }
             }
         }
     }
 
-    fn render_live_runner_view(&self, ui: &mut Ui<'_>) {
-        ui.heading("Live Runner");
-        ui.text("Planner -> Executor browser execution with Host-Verified Evidence.")
-            .muted();
+    fn render_live_runner_view(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let is_running = self.live_runner.is_running;
 
-        ui.row().gap(8).items_center().children(|ui| {
-            ui.text("Status:").font_semibold();
-            ui.badge(&self.live_runner.run_status);
-            if let Some(run_id) = self.live_runner.active_run_id {
-                ui.text(format_args!("Run {run_id}")).text_sm().muted();
-            }
+        let status_tone = if self.live_runner.run_status.contains("passed") {
+            Tone::Success
+        } else if self.live_runner.run_status.contains("failed")
+            || self.live_runner.run_status.contains("Failed")
+        {
+            Tone::Danger
+        } else if self.live_runner.run_status.contains("Paused")
+            || self.live_runner.run_status.contains("Stopping")
+            || self.live_runner.run_status.contains("partial")
+            || self.live_runner.run_status.contains("aborted")
+            || self.live_runner.run_status == "Stopped"
+        {
+            Tone::Warning
+        } else if is_running {
+            Tone::Accent
+        } else {
+            Tone::Neutral
+        };
+
+        ui.row().w_fill().justify_between().items_center().children(|ui| {
+            ui.column().gap(2).children(|ui| {
+                ui.heading("Live Runner");
+                ui.text("Run all scenarios, a selected subset, or a single scenario in a live browser with Host-Verified Evidence.")
+                    .muted();
+            });
+            ui.row().gap(8).items_center().children(|ui| {
+                if is_running {
+                    ui.spinner();
+                }
+                ui.badge(&self.live_runner.run_status).tone(status_tone);
+                if let Some(run_id) = self.live_runner.active_run_id {
+                    ui.kbd(truncate_display(&run_id.to_string(), 8));
+                }
+            });
         });
 
-        if let Some(reason) = &self.live_runner.human_pause_reason {
-            ui.column().w_fill().p(12).gap(4).children(|ui| {
-                ui.text("Human Intervention Required").font_semibold();
-                ui.text(reason).text_sm();
+        let mut play_all = false;
+        let mut play_selected = false;
+        let mut play_single: Option<String> = None;
+        let mut stop_run = false;
+        let mut clear_output = false;
+        let mut open_test_plans = false;
+        let mut load_sample = false;
+        let mut open_settings = false;
+        let mut select_all = false;
+        let mut select_none = false;
+        let mut toggle_scenario: Option<String> = None;
+
+        let provider_id = self.current_provider_id();
+        let has_api_key = matches!(
+            self.secrets.get_api_key(provider_id),
+            Ok(Some(ref k)) if !k.trim().is_empty()
+        );
+
+        if let Some(plan) = self.parsed_plan.clone() {
+            let total_scenarios = plan.scenarios.len();
+            let selected_count = plan
+                .scenarios
+                .iter()
+                .filter(|s| self.live_runner.selected_scenario_ids.contains(&s.id))
+                .count();
+
+            // Control Bar Card
+            ui.card().w_fill().p(14).gap(12).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        if ui
+                            .button(format!("Play All ({total_scenarios})"))
+                            .icon(IconName::Play)
+                            .primary()
+                            .disabled(is_running || total_scenarios == 0)
+                            .clicked()
+                        {
+                            play_all = true;
+                        }
+                        if ui
+                            .button(format!("Play Selected ({selected_count})"))
+                            .icon(IconName::Play)
+                            .outline()
+                            .disabled(is_running || selected_count == 0)
+                            .clicked()
+                        {
+                            play_selected = true;
+                        }
+                        if ui
+                            .button("Stop")
+                            .outline()
+                            .disabled(!is_running)
+                            .clicked()
+                        {
+                            stop_run = true;
+                        }
+                        if ui
+                            .button("Clear")
+                            .icon(IconName::Trash)
+                            .ghost()
+                            .small()
+                            .disabled(is_running)
+                            .clicked()
+                        {
+                            clear_output = true;
+                        }
+                    });
+
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui
+                            .button(if self.live_runner.headless {
+                                "Headless: ON"
+                            } else {
+                                "Headless: OFF"
+                            })
+                            .outline()
+                            .small()
+                            .disabled(is_running)
+                            .clicked()
+                        {
+                            self.live_runner.headless = !self.live_runner.headless;
+                        }
+                        if ui
+                            .button(if self.live_runner.record_video {
+                                "Video: ON"
+                            } else {
+                                "Video: OFF"
+                            })
+                            .outline()
+                            .small()
+                            .disabled(is_running)
+                            .clicked()
+                        {
+                            self.live_runner.record_video = !self.live_runner.record_video;
+                        }
+                    });
+                });
+
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Globe)
+                            .size(15)
+                            .text_color(theme.accent);
+                        ui.text(truncate_display(&plan.suite.name, 42))
+                            .font_semibold();
+                        ui.text(truncate_display(&plan.suite.base_url, 48))
+                            .text_sm()
+                            .muted()
+                            .mono();
+                    });
+                    ui.row().gap(6).items_center().children(|ui| {
+                        let provider_label = PROVIDERS
+                            .iter()
+                            .find(|(idx, _)| *idx == self.provider_idx)
+                            .map(|(_, name)| *name)
+                            .unwrap_or("Gemini API");
+                        ui.badge(provider_label).primary();
+                        if !has_api_key
+                            && ui
+                                .button("Set API Key")
+                                .icon(IconName::Settings)
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            open_settings = true;
+                        }
+                    });
+                });
+
+                if !has_api_key {
+                    ui.alert(format!(
+                        "No API key saved for '{provider_id}'. Add your key in Settings before starting a live run."
+                    ))
+                    .warning();
+                }
+            });
+
+            // Scenario Queue Card
+            ui.card().w_fill().p(14).gap(10).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Layers)
+                            .size(16)
+                            .text_color(theme.accent);
+                        ui.text("Scenario Queue").font_semibold();
+                        ui.badge(total_scenarios).primary();
+                    });
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui
+                            .button("Select All")
+                            .ghost()
+                            .small()
+                            .disabled(is_running || total_scenarios == 0)
+                            .clicked()
+                        {
+                            select_all = true;
+                        }
+                        if ui
+                            .button("Select None")
+                            .ghost()
+                            .small()
+                            .disabled(is_running || selected_count == 0)
+                            .clicked()
+                        {
+                            select_none = true;
+                        }
+                    });
+                });
+
+                for scen in &plan.scenarios {
+                    let is_selected = self.live_runner.selected_scenario_ids.contains(&scen.id);
+                    let scen_status = self
+                        .live_runner
+                        .scenario_statuses
+                        .get(&scen.id)
+                        .map(String::as_str)
+                        .unwrap_or("Idle");
+
+                    let scen_tone = match scen_status {
+                        "Passed" => Tone::Success,
+                        "Failed" | "Stalled" => Tone::Danger,
+                        "Paused" | "Aborted" => Tone::Warning,
+                        "Running" => Tone::Accent,
+                        _ => Tone::Neutral,
+                    };
+
+                    ui.row()
+                        .w_fill()
+                        .bg_muted()
+                        .bordered()
+                        .rounded_md()
+                        .p(10)
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                let select_btn = ui
+                                    .button(if is_selected { "Selected" } else { "Select" })
+                                    .small()
+                                    .disabled(is_running);
+                                let select_clicked = if is_selected {
+                                    select_btn.icon(IconName::Check).primary().clicked()
+                                } else {
+                                    select_btn.outline().clicked()
+                                };
+                                if select_clicked {
+                                    toggle_scenario = Some(scen.id.clone());
+                                }
+
+                                ui.badge(&scen.id).primary();
+                                ui.badge(&scen.module);
+                                ui.text(truncate_display(&scen.title, 56))
+                                    .font_medium();
+                                if let Some(account) = &scen.account {
+                                    ui.badge(account).icon(IconName::User);
+                                }
+                            });
+
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if scen_status != "Idle" {
+                                    ui.badge(scen_status).tone(scen_tone);
+                                }
+                                if ui
+                                    .button("Play")
+                                    .icon(IconName::Play)
+                                    .outline()
+                                    .small()
+                                    .disabled(is_running)
+                                    .clicked()
+                                {
+                                    play_single = Some(scen.id.clone());
+                                }
+                            });
+                        });
+                }
+            });
+        } else {
+            ui.card().w_fill().p(20).gap(12).children(|ui| {
+                ui.row().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Play)
+                        .size(18)
+                        .text_color(theme.accent);
+                    ui.text("How to Start a Live Test").font_semibold();
+                });
+                ui.text("1. Load a sample plan or generate one from plain text in Test Plans.")
+                    .text_sm()
+                    .muted();
+                ui.text("2. Make sure your AI provider API key is saved in Settings.")
+                    .text_sm()
+                    .muted();
+                ui.text("3. Click Play All to run the full suite, or Play on any individual scenario.")
+                    .text_sm()
+                    .muted();
+
+                ui.row().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button("Open Test Plans")
+                        .icon(IconName::FileCode)
+                        .primary()
+                        .clicked()
+                    {
+                        open_test_plans = true;
+                    }
+                    if ui
+                        .button("Load Sample Plan")
+                        .icon(IconName::Sparkle)
+                        .outline()
+                        .clicked()
+                    {
+                        load_sample = true;
+                    }
+                    if !has_api_key
+                        && ui
+                            .button("Configure API Key")
+                            .icon(IconName::Settings)
+                            .outline()
+                            .clicked()
+                    {
+                        open_settings = true;
+                    }
+                });
             });
         }
 
+        if let Some(reason) = &self.live_runner.human_pause_reason {
+            ui.alert(reason)
+                .warning()
+                .title("Human Intervention Required");
+        }
+
         ui.row().w_fill().gap(16).items_start().children(|ui| {
-            ui.column().w_fill().p(12).gap(6).children(|ui| {
-                ui.text(format_args!(
-                    "Step Trace Stream ({})",
-                    self.live_runner.step_traces.len()
-                ))
-                .font_semibold();
+            ui.card().w_fill().p(14).gap(8).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.text("Step Trace Stream").font_semibold();
+                    ui.badge(self.live_runner.step_traces.len()).primary();
+                });
+
                 if self.live_runner.step_traces.is_empty() {
-                    ui.text("Waiting for orchestrator events...")
+                    ui.text("No browser steps recorded yet. Click Play All or Play on a scenario to begin.")
                         .text_sm()
                         .muted();
                 } else {
-                    for line in self.live_runner.step_traces.iter().rev().take(25).rev() {
-                        ui.text(truncate_display(line, 140)).text_sm();
+                    for line in self.live_runner.step_traces.iter().rev().take(30).rev() {
+                        ui.text(truncate_display(line, 140)).text_sm().mono();
+                    }
+                }
+
+                if !self.live_runner.logs.is_empty() {
+                    ui.container(Style::default().w_fill().h(1).bg(theme.border));
+                    ui.text(format_args!(
+                        "Runner Logs ({})",
+                        self.live_runner.logs.len()
+                    ))
+                    .text_sm()
+                    .font_semibold();
+                    for log_line in self.live_runner.logs.iter().rev().take(12).rev() {
+                        ui.text(truncate_display(log_line, 140))
+                            .text_sm()
+                            .muted()
+                            .mono();
                     }
                 }
             });
-            ui.column().w_fill().p(12).gap(6).children(|ui| {
-                ui.text("Host-Verified Evidence").font_semibold();
-                ui.text(format_args!(
-                    "HTTP >= 400 errors: {} · Screenshots: {} · Findings: {}",
-                    self.live_runner.http_errors.len(),
-                    self.live_runner.screenshots.len(),
-                    self.live_runner.findings.len()
-                ))
-                .text_sm()
-                .muted();
 
-                for err in &self.live_runner.http_errors {
-                    ui.text(format_args!("{} {} -> {}", err.method, err.url, err.status))
-                        .text_sm();
-                }
-                for (label, details) in &self.live_runner.screenshots {
-                    ui.text(format_args!("Screenshot [{label}]: {details}"))
-                        .text_sm();
-                }
-                for (cat, title) in &self.live_runner.findings {
-                    ui.text(format_args!("[{cat}] {}", truncate_display(title, 100)))
-                        .text_sm();
+            ui.card().w_fill().p(14).gap(8).children(|ui| {
+                ui.text("Host-Verified Evidence").font_semibold();
+                ui.row().gap(6).items_center().children(|ui| {
+                    let http_tone = if self.live_runner.http_errors.is_empty() {
+                        Tone::Neutral
+                    } else {
+                        Tone::Danger
+                    };
+                    let shot_tone = if self.live_runner.screenshots.is_empty() {
+                        Tone::Neutral
+                    } else {
+                        Tone::Success
+                    };
+                    let finding_tone = if self.live_runner.findings.is_empty() {
+                        Tone::Neutral
+                    } else {
+                        Tone::Warning
+                    };
+                    ui.badge(format_args!(
+                        "{} HTTP errors",
+                        self.live_runner.http_errors.len()
+                    ))
+                    .tone(http_tone);
+                    ui.badge(format_args!(
+                        "{} screenshots",
+                        self.live_runner.screenshots.len()
+                    ))
+                    .tone(shot_tone);
+                    ui.badge(format_args!(
+                        "{} findings",
+                        self.live_runner.findings.len()
+                    ))
+                    .tone(finding_tone);
+                });
+
+                if self.live_runner.http_errors.is_empty()
+                    && self.live_runner.screenshots.is_empty()
+                    && self.live_runner.findings.is_empty()
+                {
+                    ui.text("Verified HTTP errors (>= 400), SHA-256 screenshots, and AI findings will stream here during execution.")
+                        .text_sm()
+                        .muted();
+                } else {
+                    for err in &self.live_runner.http_errors {
+                        ui.text(format_args!("{} {} -> {}", err.method, err.url, err.status))
+                            .text_sm()
+                            .mono();
+                    }
+                    for (label, details) in &self.live_runner.screenshots {
+                        ui.text(format_args!("Screenshot [{label}]: {details}"))
+                            .text_sm()
+                            .mono();
+                    }
+                    for (cat, title) in &self.live_runner.findings {
+                        ui.text(format_args!("[{cat}] {}", truncate_display(title, 100)))
+                            .text_sm();
+                    }
                 }
             });
         });
+
+        // Apply deferred actions
+        if open_test_plans {
+            self.active_tab = NavTab::TestPlans;
+        }
+        if open_settings {
+            self.active_tab = NavTab::Settings;
+        }
+        if load_sample {
+            self.plan_source_input = self.sample_plan_yaml();
+            self.parse_active_plan();
+        }
+        if select_all {
+            if let Some(plan) = &self.parsed_plan {
+                for scen in &plan.scenarios {
+                    self.live_runner
+                        .selected_scenario_ids
+                        .insert(scen.id.clone());
+                }
+            }
+        }
+        if select_none {
+            self.live_runner.selected_scenario_ids.clear();
+        }
+        if let Some(id) = toggle_scenario {
+            if !self.live_runner.selected_scenario_ids.remove(&id) {
+                self.live_runner.selected_scenario_ids.insert(id);
+            }
+        }
+        if clear_output {
+            self.clear_live_runner_output();
+        }
+        if stop_run {
+            self.stop_live_run();
+        }
+        if play_all {
+            self.start_live_run(None);
+        } else if play_selected {
+            let ids: Vec<String> = self
+                .parsed_plan
+                .as_ref()
+                .map(|p| {
+                    p.scenarios
+                        .iter()
+                        .filter(|s| self.live_runner.selected_scenario_ids.contains(&s.id))
+                        .map(|s| s.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.start_live_run(Some(ids));
+        } else if let Some(scen_id) = play_single {
+            self.start_live_run(Some(vec![scen_id]));
+        }
     }
 
     fn render_reports_view(&self, ui: &mut Ui<'_>) {
