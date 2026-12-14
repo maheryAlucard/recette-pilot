@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use recette_core::{Account, NewAccount, NewProject, Project};
-use rusqlite::{Connection, params};
+use recette_core::{Account, NewAccount, NewProject, Project, TestSuite};
+use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -241,6 +241,137 @@ impl Storage {
             |row| row.get(0),
         )?;
         Ok(count)
+    }
+
+    pub fn upsert_test_suite(
+        &self,
+        project_id: Uuid,
+        suite_id: Option<Uuid>,
+        name: &str,
+        language: &str,
+        yaml_source: &str,
+    ) -> Result<TestSuite, StorageError> {
+        let now = Utc::now();
+        let clean_name = if name.trim().is_empty() {
+            "Untitled Suite".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let clean_lang = if language.trim().is_empty() {
+            "en".to_string()
+        } else {
+            language.trim().to_string()
+        };
+
+        if let Some(id) = suite_id {
+            let existing_created_at: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT created_at FROM test_suites WHERE id = ?1 AND project_id = ?2",
+                    params![id.to_string(), project_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(created_at_str) = existing_created_at {
+                self.conn.execute(
+                    "UPDATE test_suites
+                     SET name = ?1, language = ?2, yaml_source = ?3, updated_at = ?4
+                     WHERE id = ?5 AND project_id = ?6",
+                    params![
+                        clean_name,
+                        clean_lang,
+                        yaml_source,
+                        now.to_rfc3339(),
+                        id.to_string(),
+                        project_id.to_string(),
+                    ],
+                )?;
+
+                return Ok(TestSuite {
+                    id,
+                    project_id,
+                    name: clean_name,
+                    language: clean_lang,
+                    yaml_source: yaml_source.to_string(),
+                    created_at: DateTime::parse_from_rfc3339(&created_at_str)?
+                        .with_timezone(&Utc),
+                    updated_at: now,
+                });
+            }
+        }
+
+        let suite = TestSuite {
+            id: Uuid::new_v4(),
+            project_id,
+            name: clean_name,
+            language: clean_lang,
+            yaml_source: yaml_source.to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.conn.execute(
+            "INSERT INTO test_suites (id, project_id, name, language, yaml_source, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                suite.id.to_string(),
+                suite.project_id.to_string(),
+                suite.name,
+                suite.language,
+                suite.yaml_source,
+                suite.created_at.to_rfc3339(),
+                suite.updated_at.to_rfc3339(),
+            ],
+        )?;
+
+        Ok(suite)
+    }
+
+    pub fn list_test_suites_for_project(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<TestSuite>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, name, language, yaml_source, created_at, updated_at
+             FROM test_suites
+             WHERE project_id = ?1
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+
+        let mut suites = Vec::new();
+        for row in rows {
+            let (id, pid, name, language, yaml_source, created_at, updated_at) = row?;
+            suites.push(TestSuite {
+                id: Uuid::parse_str(&id)?,
+                project_id: Uuid::parse_str(&pid)?,
+                name,
+                language,
+                yaml_source,
+                created_at: DateTime::parse_from_rfc3339(&created_at)?.with_timezone(&Utc),
+                updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
+            });
+        }
+        Ok(suites)
+    }
+
+    pub fn delete_test_suite(&self, suite_id: Uuid) -> Result<usize, StorageError> {
+        let affected = self.conn.execute(
+            "DELETE FROM test_suites WHERE id = ?1",
+            params![suite_id.to_string()],
+        )?;
+        Ok(affected)
     }
 
     pub fn count_runs_for_project(&self, project_id: Uuid) -> Result<i64, StorageError> {

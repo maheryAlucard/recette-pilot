@@ -7,7 +7,7 @@ use cpui::{App, IconName, Options, Style, Tone, Ui};
 use recette_browser::{BrowserDriver, PlaywrightSidecarDriver, SidecarConfig};
 use recette_core::{
     Account, DiffChange, HttpErrorFact, NewProject, Project, RunDiff, RunStatus, RunnerEvent,
-    ScenarioSpec, TestPlan,
+    ScenarioSpec, TestPlan, TestSuite,
 };
 use recette_orchestrator::{
     Executor, ExecutorOutcome, GeminiClient, OpenAiCompatibleClient, Planner, RoleSessionManager,
@@ -27,6 +27,7 @@ fn truncate_display(text: &str, max_chars: usize) -> String {
 }
 
 const DB_RELATIVE_PATH: &str = "data/recettepilot.db";
+const FALLBACK_PLAN_PATH: &str = "data/last_plan.yaml";
 
 const PROVIDERS: [(usize, &str); 2] = [(0, "Gemini API"), (1, "OpenAI-Compatible")];
 
@@ -138,6 +139,8 @@ struct RecettePilotApp {
     live_runner: LiveRunnerState,
 
     // Test Plans & Run Diff state
+    saved_suites: Vec<TestSuite>,
+    active_suite_id: Option<Uuid>,
     plan_source_input: String,
     parsed_plan: Option<TestPlan>,
     plan_parse_error: Option<String>,
@@ -166,6 +169,8 @@ impl RecettePilotApp {
             status_message: None,
             error_message: None,
             live_runner: LiveRunnerState::default(),
+            saved_suites: Vec::new(),
+            active_suite_id: None,
             plan_source_input: String::new(),
             parsed_plan: None,
             plan_parse_error: None,
@@ -181,6 +186,7 @@ impl RecettePilotApp {
             }
             Err(err) => {
                 app.error_message = Some(format!("Failed to open SQLite store: {err}"));
+                app.reload_suites();
             }
         }
 
@@ -215,9 +221,101 @@ impl RecettePilotApp {
                     self.selected_project_id = self.projects.first().map(|p| p.id);
                 }
                 self.reload_accounts();
+                self.reload_suites();
             }
             Err(err) => {
                 self.error_message = Some(format!("Failed to load projects: {err}"));
+            }
+        }
+    }
+
+    fn materialize_plan(&mut self, plan: &TestPlan) {
+        let mut overrides = BTreeMap::new();
+        if let Some(project) = self.selected_project()
+            && !project.run_prefix.trim().is_empty()
+        {
+            overrides.insert("RUN_PREFIX".to_string(), project.run_prefix.clone());
+        }
+        self.parsed_plan = Some(plan.materialize(&overrides));
+    }
+
+    fn persist_current_plan(&mut self, plan: &TestPlan) {
+        if let (Some(storage), Some(project_id)) = (&self.storage, self.selected_project_id) {
+            match storage.upsert_test_suite(
+                project_id,
+                self.active_suite_id,
+                &plan.suite.name,
+                &plan.suite.language,
+                &self.plan_source_input,
+            ) {
+                Ok(saved) => {
+                    self.active_suite_id = Some(saved.id);
+                    if let Ok(list) = storage.list_test_suites_for_project(project_id) {
+                        self.saved_suites = list;
+                    }
+                }
+                Err(err) => {
+                    self.error_message = Some(format!("Failed to save test plan: {err}"));
+                }
+            }
+        } else {
+            let path = PathBuf::from(FALLBACK_PLAN_PATH);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::write(&path, &self.plan_source_input) {
+                self.error_message = Some(format!("Failed to persist test plan: {err}"));
+            }
+        }
+    }
+
+    fn reload_suites(&mut self) {
+        self.plan_parse_error = None;
+        if let (Some(storage), Some(project_id)) = (&self.storage, self.selected_project_id) {
+            match storage.list_test_suites_for_project(project_id) {
+                Ok(suites) => {
+                    self.saved_suites = suites;
+                    if let Some(first) = self.saved_suites.first().cloned() {
+                        self.active_suite_id = Some(first.id);
+                        self.plan_source_input = first.yaml_source;
+                        match TestPlan::parse_auto(&self.plan_source_input) {
+                            Ok(plan) => self.materialize_plan(&plan),
+                            Err(err) => {
+                                self.parsed_plan = None;
+                                self.plan_parse_error = Some(err.to_string());
+                            }
+                        }
+                    } else {
+                        self.active_suite_id = None;
+                        self.plan_source_input.clear();
+                        self.parsed_plan = None;
+                    }
+                }
+                Err(err) => {
+                    self.error_message = Some(format!("Failed to load saved test plans: {err}"));
+                }
+            }
+        } else {
+            self.saved_suites.clear();
+            self.active_suite_id = None;
+            let path = PathBuf::from(FALLBACK_PLAN_PATH);
+            if path.exists()
+                && let Ok(yaml) = std::fs::read_to_string(&path)
+                && !yaml.trim().is_empty()
+            {
+                self.plan_source_input = yaml;
+                match TestPlan::parse_auto(&self.plan_source_input) {
+                    Ok(plan) => self.materialize_plan(&plan),
+                    Err(err) => {
+                        self.parsed_plan = None;
+                        self.plan_parse_error = Some(err.to_string());
+                    }
+                }
+            } else {
+                self.plan_source_input.clear();
+                self.parsed_plan = None;
             }
         }
     }
@@ -639,6 +737,7 @@ impl RecettePilotApp {
         if let Some(id) = select_id {
             self.selected_project_id = Some(id);
             self.reload_accounts();
+            self.reload_suites();
         }
         if let Some(id) = delete_id {
             self.delete_project(id);
@@ -669,13 +768,8 @@ impl RecettePilotApp {
         self.plan_parse_error = None;
         match TestPlan::parse_auto(&self.plan_source_input) {
             Ok(plan) => {
-                let mut overrides = BTreeMap::new();
-                if let Some(project) = self.selected_project()
-                    && !project.run_prefix.trim().is_empty()
-                {
-                    overrides.insert("RUN_PREFIX".to_string(), project.run_prefix.clone());
-                }
-                self.parsed_plan = Some(plan.materialize(&overrides));
+                self.materialize_plan(&plan);
+                self.persist_current_plan(&plan);
             }
             Err(err) => {
                 self.parsed_plan = None;
@@ -796,17 +890,15 @@ impl RecettePilotApp {
                         ));
                     }
                 }
-                let mut overrides = BTreeMap::new();
-                if let Some(project) = self.selected_project()
-                    && !project.run_prefix.trim().is_empty()
-                {
-                    overrides.insert("RUN_PREFIX".to_string(), project.run_prefix.clone());
-                }
-                let materialized = plan.materialize(&overrides);
-                let count = materialized.scenarios.len();
-                self.parsed_plan = Some(materialized);
+                self.materialize_plan(&plan);
+                self.persist_current_plan(&plan);
+                let count = self
+                    .parsed_plan
+                    .as_ref()
+                    .map(|p| p.scenarios.len())
+                    .unwrap_or(0);
                 self.status_message = Some(format!(
-                    "AI generated & materialized test plan ({count} scenarios)."
+                    "AI generated & saved test plan ({count} scenarios)."
                 ));
             }
             Ok(Err(err)) => {
@@ -858,6 +950,111 @@ impl RecettePilotApp {
                 .warning();
         }
 
+        if self.selected_project().is_some() && !self.saved_suites.is_empty() {
+            let mut new_plan_clicked = false;
+            let mut load_suite: Option<TestSuite> = None;
+            let mut delete_suite_id: Option<Uuid> = None;
+
+            ui.card().w_fill().p(14).gap(10).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Folders)
+                            .size(16)
+                            .text_color(theme.accent);
+                        ui.text("Saved Test Plans").font_semibold();
+                        ui.badge(self.saved_suites.len()).primary();
+                    });
+                    if ui
+                        .button("New Plan")
+                        .icon(IconName::Plus)
+                        .outline()
+                        .small()
+                        .disabled(self.plan_transforming)
+                        .clicked()
+                    {
+                        new_plan_clicked = true;
+                    }
+                });
+
+                for suite in &self.saved_suites {
+                    let is_active = self.active_suite_id == Some(suite.id);
+                    ui.row()
+                        .w_fill()
+                        .bg_muted()
+                        .bordered()
+                        .rounded_md()
+                        .p(10)
+                        .justify_between()
+                        .items_center()
+                        .children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.text(truncate_display(&suite.name, 48)).font_medium();
+                                ui.badge(&suite.language);
+                                if is_active {
+                                    ui.badge("Active").success().icon(IconName::Check);
+                                }
+                            });
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if !is_active
+                                    && ui
+                                        .button("Load")
+                                        .outline()
+                                        .small()
+                                        .disabled(self.plan_transforming)
+                                        .clicked()
+                                {
+                                    load_suite = Some(suite.clone());
+                                }
+                                if ui
+                                    .button("Delete")
+                                    .icon(IconName::Trash)
+                                    .outline()
+                                    .small()
+                                    .disabled(self.plan_transforming)
+                                    .clicked()
+                                {
+                                    delete_suite_id = Some(suite.id);
+                                }
+                            });
+                        });
+                }
+            });
+
+            if new_plan_clicked {
+                self.active_suite_id = None;
+                self.plan_source_input.clear();
+                self.parsed_plan = None;
+                self.plan_parse_error = None;
+            } else if let Some(suite) = load_suite {
+                self.active_suite_id = Some(suite.id);
+                self.plan_source_input = suite.yaml_source;
+                self.plan_parse_error = None;
+                match TestPlan::parse_auto(&self.plan_source_input) {
+                    Ok(plan) => self.materialize_plan(&plan),
+                    Err(err) => {
+                        self.parsed_plan = None;
+                        self.plan_parse_error = Some(err.to_string());
+                    }
+                }
+            } else if let Some(suite_id) = delete_suite_id {
+                if let Some(storage) = &self.storage {
+                    match storage.delete_test_suite(suite_id) {
+                        Ok(_) => {
+                            if self.active_suite_id == Some(suite_id) {
+                                self.active_suite_id = None;
+                            }
+                            self.reload_suites();
+                            self.status_message = Some("Saved test plan deleted.".to_string());
+                        }
+                        Err(err) => {
+                            self.error_message =
+                                Some(format!("Failed to delete saved test plan: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
         ui.card().w_fill().p(14).gap(10).children(|ui| {
             let line_count = self.plan_source_input.lines().count().max(1);
             let char_count = self.plan_source_input.chars().count();
@@ -887,9 +1084,13 @@ impl RecettePilotApp {
                         .disabled(self.plan_source_input.is_empty() || self.plan_transforming)
                         .clicked()
                     {
+                        self.active_suite_id = None;
                         self.plan_source_input.clear();
                         self.parsed_plan = None;
                         self.plan_parse_error = None;
+                        if self.selected_project_id.is_none() {
+                            let _ = std::fs::remove_file(FALLBACK_PLAN_PATH);
+                        }
                     }
                 });
             });
