@@ -23,36 +23,36 @@ Phased implementation checklist to take **RecettePilot** from empty repo to a pr
 
 ## Phase 1 — Browser Driver & Evidence Engine
 
-- [ ] Choose and wire primary browser engine:
-  - [ ] **Option A (Recommended MVP)**: Playwright sidecar communicating over JSON-RPC stdio with Rust
+- [x] Choose and wire primary browser engine:
+  - [x] **Option A (Recommended MVP)**: Playwright sidecar communicating over JSON-RPC stdio with Rust
   - [ ] **Option B**: Pure Rust CDP via `chromiumoxide`
-- [ ] Implement browser primitives exposed to the Rust orchestrator:
-  - [ ] `navigate(url)`
-  - [ ] `snapshot()` — compact interactive accessibility tree / element index + visible alerts/modals
-  - [ ] `click(target)`, `fill(target, value)`, `select(target, option)`, `press(key)`
-  - [ ] `wait_for(condition)` & `reload()`
-  - [ ] `screenshot(label)` — save PNG to run evidence directory
-  - [ ] Optional video recording per run (processed/compressed with `ffmpeg-skill`)
-- [ ] Implement passive telemetry collectors in the browser driver (leveraging `chrome-devtools`, `cookie-debugging`, and `a11y-debugging` patterns):
-  - [ ] HTTP response listener (capture all `>= 400` responses, method, URL, status, error body snippet)
-  - [ ] Console `error` & uncaught `pageerror` listener
-  - [ ] Origin / navigation tracker (`visited_origins`, `blocked_origins`)
-- [ ] Implement **Host-Verified Facts** accumulator in Rust (immutable record of actual URLs visited, HTTP errors observed, and screenshots written to disk)
+- [x] Implement browser primitives exposed to the Rust orchestrator:
+  - [x] `navigate(url)`
+  - [x] `snapshot()` — compact interactive accessibility tree / element index + visible alerts/modals
+  - [x] `click(target)`, `fill(target, value)`, `select(target, option)`, `press(key)`
+  - [x] `wait_for(condition)` & `reload()`
+  - [x] `screenshot(label)` — save PNG to run evidence directory
+  - [x] Optional video recording per run (processed/compressed with `ffmpeg-skill`)
+- [x] Implement passive telemetry collectors in the browser driver (leveraging `chrome-devtools`, `cookie-debugging`, and `a11y-debugging` patterns):
+  - [x] HTTP response listener (capture all `>= 400` responses, method, URL, status, error body snippet)
+  - [x] Console `error` & uncaught `pageerror` listener
+  - [x] Origin / navigation tracker (`visited_origins`, `blocked_origins`)
+- [x] Implement **Host-Verified Facts** accumulator in Rust (immutable record of actual URLs visited, HTTP errors observed, and screenshots written to disk)
 
 ---
 
 ## Phase 2 — AI Orchestrator (Planner -> Executor Loop)
 
-- [ ] Build Gemini API (and optional OpenAI-compatible) async client in Rust (`reqwest` + `tokio`), aligned with `gemini-api-dev` & `gemini-api-cli` best practices
-- [ ] Implement tool-calling executor loop:
-  - [ ] Pass compact `snapshot()` + scenario objective + allowed tools
-  - [ ] Enforce step budget, stall detection, and human-in-the-loop pause (e.g. CAPTCHA or 2FA)
-  - [ ] Record every tool call & observed result as a structured replayable step
-- [ ] Implement **Planner** stage:
-  - [ ] Generate structured scenario checklists from plain-English specs or existing docs
-  - [ ] Re-plan / diagnose on repeated step failure
-  - [ ] Classify findings strictly into **Blocking Bug**, **Critical Bug**, **Medium Bug**, **UI/UX Issue**, or **Change Request / Product Question**
-- [ ] Add live streaming events from `crates/core` to `crates/ui` via Rust async channels (`tokio::sync::mpsc`) so CPUI renders step progress, HTTP errors, and screenshots in real time
+- [x] Build Gemini API (and optional OpenAI-compatible) async client in Rust (`reqwest` + `tokio`), aligned with `gemini-api-dev` & `gemini-api-cli` best practices
+- [x] Implement tool-calling executor loop:
+  - [x] Pass compact `snapshot()` + scenario objective + allowed tools
+  - [x] Enforce step budget, stall detection, and human-in-the-loop pause (e.g. CAPTCHA or 2FA)
+  - [x] Record every tool call & observed result as a structured replayable step
+- [x] Implement **Planner** stage:
+  - [x] Generate structured scenario checklists from plain-English specs or existing docs
+  - [x] Re-plan / diagnose on repeated step failure
+  - [x] Classify findings strictly into **Blocking Bug**, **Critical Bug**, **Medium Bug**, **UI/UX Issue**, or **Change Request / Product Question**
+- [x] Add live streaming events from `crates/core` to `crates/ui` via Rust async channels (`tokio::sync::mpsc`) so CPUI renders step progress, HTTP errors, and screenshots in real time
 
 ---
 

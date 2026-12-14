@@ -1,3 +1,18 @@
+pub mod executor;
+pub mod llm;
+pub mod planner;
+
+pub use executor::{
+    Executor, ExecutorOutcome, ScenarioExecutionResult, browser_tool_specs, detect_human_gate,
+};
+pub use llm::{
+    GeminiClient, HttpLlmClient, LlmClient, LlmMessage, LlmRequest, LlmResponse,
+    OpenAiCompatibleClient, ToolCall, ToolSpec,
+};
+pub use planner::{
+    ClassifiedFinding, FindingCategory, PlannedScenario, Planner, ReplanDecision,
+};
+
 use recette_core::RunnerEvent;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -9,6 +24,14 @@ pub enum OrchestratorError {
     MissingApiKey(String),
     #[error("Event channel closed")]
     ChannelClosed,
+    #[error("HTTP request failed: {0}")]
+    Http(String),
+    #[error("LLM API returned error: {0}")]
+    LlmApi(String),
+    #[error("Invalid LLM response: {0}")]
+    InvalidLlmResponse(String),
+    #[error("Browser driver error: {0}")]
+    Browser(#[from] recette_browser::BrowserError),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,7 +62,9 @@ pub struct OrchestratorConfig {
     pub provider: LlmProvider,
     pub planner_model: String,
     pub executor_model: String,
+    pub openai_base_url: Option<String>,
     pub max_steps_per_scenario: usize,
+    pub stall_threshold: usize,
 }
 
 impl Default for OrchestratorConfig {
@@ -48,7 +73,9 @@ impl Default for OrchestratorConfig {
             provider: LlmProvider::Gemini,
             planner_model: "gemini-2.5-pro".to_string(),
             executor_model: "gemini-2.5-flash".to_string(),
+            openai_base_url: None,
             max_steps_per_scenario: 25,
+            stall_threshold: 3,
         }
     }
 }
@@ -68,5 +95,395 @@ impl Orchestrator {
             .send(event)
             .await
             .map_err(|_| OrchestratorError::ChannelClosed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use recette_browser::{BrowserDriver, BrowserError, InteractiveElement, PageSnapshot};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+
+    struct MockLlmClient {
+        responses: Mutex<VecDeque<LlmResponse>>,
+    }
+
+    impl MockLlmClient {
+        fn new(responses: Vec<LlmResponse>) -> Self {
+            Self {
+                responses: Mutex::new(VecDeque::from(responses)),
+            }
+        }
+    }
+
+    impl LlmClient for MockLlmClient {
+        fn generate<'a>(
+            &'a self,
+            _request: LlmRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, OrchestratorError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let mut guard = self.responses.lock().unwrap();
+                guard.pop_front().ok_or_else(|| {
+                    OrchestratorError::InvalidLlmResponse("No mock response remaining".to_string())
+                })
+            })
+        }
+    }
+
+    struct MockBrowserDriver {
+        snapshot: PageSnapshot,
+        actions: Vec<String>,
+    }
+
+    impl MockBrowserDriver {
+        fn new(snapshot: PageSnapshot) -> Self {
+            Self {
+                snapshot,
+                actions: Vec::new(),
+            }
+        }
+    }
+
+    impl BrowserDriver for MockBrowserDriver {
+        fn navigate(&mut self, url: &str) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push(format!("navigate:{url}"));
+            self.snapshot.url = url.to_string();
+            Ok(self.snapshot.clone())
+        }
+
+        fn snapshot(&mut self) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push("snapshot".to_string());
+            Ok(self.snapshot.clone())
+        }
+
+        fn click(&mut self, target: &str) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push(format!("click:{target}"));
+            Ok(self.snapshot.clone())
+        }
+
+        fn fill(&mut self, target: &str, value: &str) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push(format!("fill:{target}={value}"));
+            Ok(self.snapshot.clone())
+        }
+
+        fn select(&mut self, target: &str, option: &str) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push(format!("select:{target}={option}"));
+            Ok(self.snapshot.clone())
+        }
+
+        fn press(&mut self, key: &str) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push(format!("press:{key}"));
+            Ok(self.snapshot.clone())
+        }
+
+        fn wait_for(&mut self, condition: &str) -> Result<(), BrowserError> {
+            self.actions.push(format!("wait_for:{condition}"));
+            Ok(())
+        }
+
+        fn reload(&mut self) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push("reload".to_string());
+            Ok(self.snapshot.clone())
+        }
+
+        fn screenshot(&mut self, label: &str) -> Result<String, BrowserError> {
+            self.actions.push(format!("screenshot:{label}"));
+            Ok(format!("evidence/{label}.png"))
+        }
+    }
+
+    fn sample_snapshot(title: &str) -> PageSnapshot {
+        PageSnapshot {
+            url: "https://example.test/login".to_string(),
+            title: title.to_string(),
+            active_modal: None,
+            alerts: Vec::new(),
+            elements: vec![InteractiveElement {
+                index: 0,
+                role: "textbox".to_string(),
+                label: "Email".to_string(),
+                name: Some("email".to_string()),
+                value: None,
+                disabled: false,
+                required: true,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_happy_path_records_traces_and_events() {
+        let client = MockLlmClient::new(vec![
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "fill".to_string(),
+                    arguments: json!({"target": "0", "value": "qa@example.test"}),
+                }],
+            },
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "screenshot".to_string(),
+                    arguments: json!({"label": "after_login"}),
+                }],
+            },
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "complete_scenario".to_string(),
+                    arguments: json!({"summary": "Logged in cleanly"}),
+                }],
+            },
+        ]);
+
+        let mut driver = MockBrowserDriver::new(sample_snapshot("Sign in"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let executor = Executor::new(10, 3);
+        let run_id = Uuid::new_v4();
+
+        let result = executor
+            .run_scenario(run_id, "SCEN-01", "Log in", &mut driver, &client, &tx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.outcome,
+            ExecutorOutcome::Completed {
+                summary: "Logged in cleanly".to_string()
+            }
+        );
+        assert_eq!(result.traces.len(), 3);
+        assert_eq!(result.screenshots, vec!["evidence/after_login.png"]);
+
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn executor_stops_on_budget_exhaustion() {
+        let client = MockLlmClient::new(vec![
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "click".to_string(),
+                    arguments: json!({"target": "0"}),
+                }],
+            },
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "reload".to_string(),
+                    arguments: json!({}),
+                }],
+            },
+        ]);
+
+        let mut driver = MockBrowserDriver::new(sample_snapshot("Dashboard"));
+        let (tx, _rx) = mpsc::channel(16);
+        let executor = Executor::new(2, 3);
+
+        let result = executor
+            .run_scenario(
+                Uuid::new_v4(),
+                "SCEN-02",
+                "Verify budget",
+                &mut driver,
+                &client,
+                &tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, ExecutorOutcome::BudgetExhausted { max_steps: 2 });
+        assert_eq!(result.traces.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn executor_detects_stall_on_repeated_calls() {
+        let repeated = LlmResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                name: "click".to_string(),
+                arguments: json!({"target": "0"}),
+            }],
+        };
+        let client = MockLlmClient::new(vec![repeated.clone(), repeated.clone(), repeated]);
+
+        let mut driver = MockBrowserDriver::new(sample_snapshot("Stuck Page"));
+        let (tx, _rx) = mpsc::channel(16);
+        let executor = Executor::new(10, 3);
+
+        let result = executor
+            .run_scenario(
+                Uuid::new_v4(),
+                "SCEN-03",
+                "Click submit",
+                &mut driver,
+                &client,
+                &tx,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(result.outcome, ExecutorOutcome::Stalled { .. }));
+        assert_eq!(result.traces.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn executor_pauses_on_captcha_snapshot_and_tool_call() {
+        let client_unused = MockLlmClient::new(vec![]);
+        let mut captcha_driver =
+            MockBrowserDriver::new(sample_snapshot("Please complete reCAPTCHA"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let executor = Executor::new(10, 3);
+
+        let res1 = executor
+            .run_scenario(
+                Uuid::new_v4(),
+                "SCEN-04",
+                "Checkout",
+                &mut captcha_driver,
+                &client_unused,
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res1.outcome, ExecutorOutcome::PausedForHuman { .. }));
+        assert!(matches!(
+            rx.recv().await,
+            Some(RunnerEvent::HumanInterventionRequired { .. })
+        ));
+
+        let client_tool = MockLlmClient::new(vec![LlmResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                name: "request_human_intervention".to_string(),
+                arguments: json!({"reason": "2FA SMS code required"}),
+            }],
+        }]);
+        let mut normal_driver = MockBrowserDriver::new(sample_snapshot("Account Login"));
+        let res2 = executor
+            .run_scenario(
+                Uuid::new_v4(),
+                "SCEN-05",
+                "Login with 2FA",
+                &mut normal_driver,
+                &client_tool,
+                &tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res2.outcome,
+            ExecutorOutcome::PausedForHuman {
+                reason: "2FA SMS code required".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn planner_parses_scenarios_and_five_finding_categories() {
+        let scenarios_json = r#"```json
+[
+  {
+    "code": "AUTH-01",
+    "module_name": "Authentication",
+    "title": "Valid user login",
+    "objective": "Sign in as manager and reach dashboard",
+    "expected_outcomes": ["Dashboard loads without 5xx"]
+  }
+]
+```"#;
+        let findings_json = r#"[
+  {"category":"blocking_bug","title":"500 on save","description":"Server returned 500","http_status":500,"route":"/api/save"},
+  {"category":"critical_bug","title":"Wrong total","description":"Tax calculation off"},
+  {"category":"medium_bug","title":"Stale badge","description":"Counter lags"},
+  {"category":"ui_ux_issue","title":"Clipped button","description":"Overflows on 820px"},
+  {"category":"change_request","title":"Add CSV export","description":"Requested by QA","rationale":"Speeds up audits"}
+]"#;
+
+        let client = MockLlmClient::new(vec![
+            LlmResponse {
+                text: Some(scenarios_json.to_string()),
+                tool_calls: Vec::new(),
+            },
+            LlmResponse {
+                text: Some(findings_json.to_string()),
+                tool_calls: Vec::new(),
+            },
+        ]);
+
+        let planner = Planner::new();
+        let scenarios = planner
+            .generate_scenarios(&client, "User must log in and land on dashboard")
+            .await
+            .unwrap();
+        assert_eq!(scenarios.len(), 1);
+        assert_eq!(scenarios[0].code, "AUTH-01");
+
+        let findings = planner
+            .classify_findings(&client, "Save order", &[], &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(findings.len(), 5);
+        assert_eq!(findings[0].category.display_label(), "Blocking Bug");
+        assert_eq!(findings[1].category.display_label(), "Critical Bug");
+        assert_eq!(findings[2].category.display_label(), "Medium Bug");
+        assert_eq!(findings[3].category.display_label(), "UI/UX Issue");
+        assert_eq!(
+            findings[4].category.display_label(),
+            "Change Request / Product Question"
+        );
+    }
+
+    #[test]
+    fn llm_payload_parsers_handle_gemini_and_openai_shapes() {
+        let gemini_payload = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "Clicking submit" },
+                        { "functionCall": { "name": "click", "args": { "target": "3" } } }
+                    ]
+                }
+            }]
+        });
+        let gemini_resp = GeminiClient::parse_response_payload(&gemini_payload).unwrap();
+        assert_eq!(gemini_resp.text.as_deref(), Some("Clicking submit"));
+        assert_eq!(gemini_resp.tool_calls.len(), 1);
+        assert_eq!(gemini_resp.tool_calls[0].name, "click");
+        assert_eq!(gemini_resp.tool_calls[0].arguments["target"], "3");
+
+        let openai_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "Filling email",
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": "fill",
+                            "arguments": "{\"target\":\"0\",\"value\":\"a@b.com\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let openai_resp = OpenAiCompatibleClient::parse_response_payload(&openai_payload).unwrap();
+        assert_eq!(openai_resp.text.as_deref(), Some("Filling email"));
+        assert_eq!(openai_resp.tool_calls.len(), 1);
+        assert_eq!(openai_resp.tool_calls[0].name, "fill");
+        assert_eq!(openai_resp.tool_calls[0].arguments["value"], "a@b.com");
     }
 }

@@ -94,13 +94,10 @@ fn sidecar_captures_snapshot_http_500_console_error_and_verified_screenshot() {
     let evidence_dir = std::env::temp_dir().join(format!("recettepilot_evidence_{nanos}"));
 
     let config = SidecarConfig::new(script_path, &evidence_dir);
-    eprintln!("[test] starting sidecar...");
     let mut driver = PlaywrightSidecarDriver::start(config).expect("start Playwright sidecar");
 
     let base_url = format!("http://127.0.0.1:{port}");
-    eprintln!("[test] navigating to {base_url}...");
     let snap = driver.navigate(&base_url).expect("navigate to fixture");
-    eprintln!("[test] navigated: {:?}", snap.title);
     assert_eq!(snap.title, "RecettePilot Fixture");
     assert_eq!(snap.alerts, vec!["Ready"]);
     assert!(
@@ -114,7 +111,6 @@ fn sidecar_captures_snapshot_http_500_console_error_and_verified_screenshot() {
         snap.elements
     );
 
-    eprintln!("[test] filling...");
     let after_fill = driver
         .fill("label:Invoice Ref", "RECETTE-001")
         .expect("fill Invoice Ref");
@@ -125,16 +121,12 @@ fn sidecar_captures_snapshot_http_500_console_error_and_verified_screenshot() {
         .expect("input present after fill");
     assert_eq!(filled_input.value.as_deref(), Some("RECETTE-001"));
 
-    eprintln!("[test] clicking...");
     driver.click("#submit-btn").expect("click Submit");
-    eprintln!("[test] waiting for Done:500...");
     driver.wait_for("text:Done:500").expect("wait for Done:500");
 
-    eprintln!("[test] taking screenshot...");
     let screenshot_path = driver.screenshot("after_submit").expect("capture screenshot");
     assert!(PathBuf::from(&screenshot_path).exists());
 
-    eprintln!("[test] closing...");
     let _ = driver.close().expect("close driver");
 
     let facts = driver.facts();

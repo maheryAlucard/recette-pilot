@@ -96,7 +96,7 @@ struct CloseSessionResult {
 /// Playwright JSON-RPC sidecar driver communicating over stdio pipes.
 pub struct PlaywrightSidecarDriver {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     facts: HostFactsAccumulator,
@@ -128,7 +128,7 @@ impl PlaywrightSidecarDriver {
 
         let mut driver = Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             next_id: 1,
             facts: HostFactsAccumulator::new(),
@@ -179,6 +179,8 @@ impl PlaywrightSidecarDriver {
                 let _ = self.child.kill();
             }
         }
+        // Close stdin so Node's readline loop exits cleanly before wait().
+        drop(self.stdin.take());
         let _ = self.child.wait();
         Ok(self.last_video_path.clone())
     }
@@ -196,10 +198,11 @@ impl PlaywrightSidecarDriver {
         let line = serde_json::to_string(&req)
             .map_err(|e| BrowserError::Protocol(format!("Serialize RPC request: {e}")))?;
 
-        self.stdin
+        let stdin = self.stdin.as_mut().ok_or(BrowserError::NotConnected)?;
+        stdin
             .write_all(line.as_bytes())
-            .and_then(|_| self.stdin.write_all(b"\n"))
-            .and_then(|_| self.stdin.flush())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .and_then(|_| stdin.flush())
             .map_err(|e| BrowserError::Io(format!("Write to sidecar stdin: {e}")))?;
 
         let mut resp_line = String::new();

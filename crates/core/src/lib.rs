@@ -249,6 +249,17 @@ pub enum RunnerEvent {
         file_path: String,
         sha256: String,
     },
+    HumanInterventionRequired {
+        run_id: Uuid,
+        scenario_code: String,
+        reason: String,
+    },
+    FindingRecorded {
+        run_id: Uuid,
+        scenario_code: String,
+        category: String,
+        title: String,
+    },
     RunCompleted {
         run_id: Uuid,
         status: RunStatus,

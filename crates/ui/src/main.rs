@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use cpui::{App, Options, Ui};
-use recette_core::{Account, NewProject, Project};
+use recette_core::{Account, HttpErrorFact, NewProject, Project, RunnerEvent};
 use recette_storage::{KeyringSecretStore, SecretStore, Storage};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const DB_RELATIVE_PATH: &str = "data/recettepilot.db";
@@ -38,6 +39,34 @@ impl NavTab {
     }
 }
 
+struct LiveRunnerState {
+    runner_rx: Option<mpsc::Receiver<RunnerEvent>>,
+    active_run_id: Option<Uuid>,
+    run_status: String,
+    step_traces: Vec<String>,
+    http_errors: Vec<HttpErrorFact>,
+    screenshots: Vec<(String, String)>,
+    findings: Vec<(String, String)>,
+    human_pause_reason: Option<String>,
+    logs: Vec<String>,
+}
+
+impl Default for LiveRunnerState {
+    fn default() -> Self {
+        Self {
+            runner_rx: None,
+            active_run_id: None,
+            run_status: "Idle".to_string(),
+            step_traces: Vec::new(),
+            http_errors: Vec::new(),
+            screenshots: Vec::new(),
+            findings: Vec::new(),
+            human_pause_reason: None,
+            logs: Vec::new(),
+        }
+    }
+}
+
 struct RecettePilotApp {
     storage: Option<Storage>,
     db_path: PathBuf,
@@ -59,6 +88,9 @@ struct RecettePilotApp {
     api_key_input: String,
     status_message: Option<String>,
     error_message: Option<String>,
+
+    // Live Runner stream state
+    live_runner: LiveRunnerState,
 }
 
 impl RecettePilotApp {
@@ -80,6 +112,7 @@ impl RecettePilotApp {
             api_key_input: String::new(),
             status_message: None,
             error_message: None,
+            live_runner: LiveRunnerState::default(),
         };
 
         match Storage::open(&db_path) {
@@ -448,23 +481,142 @@ impl RecettePilotApp {
         }
     }
 
+    fn drain_runner_events(&mut self) {
+        let Some(rx) = self.live_runner.runner_rx.as_mut() else {
+            return;
+        };
+
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                RunnerEvent::RunStarted { run_id, .. } => {
+                    self.live_runner.active_run_id = Some(run_id);
+                    self.live_runner.run_status = "Running".to_string();
+                    self.live_runner.step_traces.clear();
+                    self.live_runner.http_errors.clear();
+                    self.live_runner.screenshots.clear();
+                    self.live_runner.findings.clear();
+                    self.live_runner.human_pause_reason = None;
+                    self.live_runner.logs.clear();
+                }
+                RunnerEvent::StepRecorded {
+                    scenario_code,
+                    step_index,
+                    action,
+                    observed,
+                    ..
+                } => {
+                    self.live_runner.step_traces.push(format!(
+                        "[{scenario_code} #{step_index}] {action}: {observed}"
+                    ));
+                }
+                RunnerEvent::HttpErrorObserved { fact, .. } => {
+                    self.live_runner.http_errors.push(fact);
+                }
+                RunnerEvent::ScreenshotCaptured {
+                    label,
+                    file_path,
+                    sha256,
+                    ..
+                } => {
+                    let short_hash = if sha256.len() >= 12 {
+                        &sha256[..12]
+                    } else {
+                        &sha256
+                    };
+                    self.live_runner
+                        .screenshots
+                        .push((label, format!("{file_path} ({short_hash})")));
+                }
+                RunnerEvent::HumanInterventionRequired {
+                    scenario_code,
+                    reason,
+                    ..
+                } => {
+                    self.live_runner.run_status = "Paused (Human Input Required)".to_string();
+                    self.live_runner.human_pause_reason =
+                        Some(format!("[{scenario_code}] {reason}"));
+                }
+                RunnerEvent::FindingRecorded {
+                    scenario_code,
+                    category,
+                    title,
+                    ..
+                } => {
+                    self.live_runner
+                        .findings
+                        .push((category, format!("[{scenario_code}] {title}")));
+                }
+                RunnerEvent::RunCompleted { status, .. } => {
+                    self.live_runner.run_status = format!("Completed ({})", status.as_str());
+                }
+                RunnerEvent::Log { level, message } => {
+                    self.live_runner
+                        .logs
+                        .push(format!("[{level}] {message}"));
+                }
+            }
+        }
+    }
+
     fn render_live_runner_view(&self, ui: &mut Ui<'_>) {
         ui.heading("Live Runner");
         ui.text("Planner -> Executor browser execution with Host-Verified Evidence.")
             .muted();
 
+        ui.row().gap(8).items_center().children(|ui| {
+            ui.text("Status:").font_semibold();
+            ui.badge(&self.live_runner.run_status);
+            if let Some(run_id) = self.live_runner.active_run_id {
+                ui.text(format_args!("Run {run_id}")).text_sm().muted();
+            }
+        });
+
+        if let Some(reason) = &self.live_runner.human_pause_reason {
+            ui.column().w_fill().p(12).gap(4).children(|ui| {
+                ui.text("Human Intervention Required").font_semibold();
+                ui.text(reason).text_sm();
+            });
+        }
+
         ui.row().w_fill().gap(16).items_start().children(|ui| {
             ui.column().w_fill().p(12).gap(6).children(|ui| {
-                ui.text("Step Trace Stream").font_semibold();
-                ui.text("Waiting for Phase 1 Browser Driver & Phase 2 Orchestrator.")
-                    .text_sm()
-                    .muted();
+                ui.text(format_args!(
+                    "Step Trace Stream ({})",
+                    self.live_runner.step_traces.len()
+                ))
+                .font_semibold();
+                if self.live_runner.step_traces.is_empty() {
+                    ui.text("Waiting for orchestrator events...")
+                        .text_sm()
+                        .muted();
+                } else {
+                    for line in self.live_runner.step_traces.iter().rev().take(25).rev() {
+                        ui.text(line).text_sm();
+                    }
+                }
             });
             ui.column().w_fill().p(12).gap(6).children(|ui| {
                 ui.text("Host-Verified Evidence").font_semibold();
-                ui.text("Visited origins, HTTP >= 400 responses, console errors, and SHA-256 PNG hashes will appear here.")
-                    .text_sm()
-                    .muted();
+                ui.text(format_args!(
+                    "HTTP >= 400 errors: {} · Screenshots: {} · Findings: {}",
+                    self.live_runner.http_errors.len(),
+                    self.live_runner.screenshots.len(),
+                    self.live_runner.findings.len()
+                ))
+                .text_sm()
+                .muted();
+
+                for err in &self.live_runner.http_errors {
+                    ui.text(format_args!("{} {} -> {}", err.method, err.url, err.status))
+                        .text_sm();
+                }
+                for (label, details) in &self.live_runner.screenshots {
+                    ui.text(format_args!("Screenshot [{label}]: {details}"))
+                        .text_sm();
+                }
+                for (cat, title) in &self.live_runner.findings {
+                    ui.text(format_args!("[{cat}] {title}")).text_sm();
+                }
             });
         });
     }
@@ -526,6 +678,7 @@ impl RecettePilotApp {
 
 impl App for RecettePilotApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.drain_runner_events();
         ui.row().w_fill().h_fill().children(|ui| {
             self.render_sidebar(ui);
 

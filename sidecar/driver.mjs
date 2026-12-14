@@ -460,35 +460,40 @@ function writeResponse(payload) {
   process.stdout.write(`${JSON.stringify(payload)}\n`);
 }
 
-rl.on("line", async (line) => {
+let queue = Promise.resolve();
+
+rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
 
-  let req;
-  try {
-    req = JSON.parse(trimmed);
-  } catch (err) {
-    writeResponse({
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32700, message: `Parse error: ${err.message}` },
-    });
-    return;
-  }
+  queue = queue.then(async () => {
+    let req;
+    try {
+      req = JSON.parse(trimmed);
+    } catch (err) {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: `Parse error: ${err.message}` },
+      });
+      return;
+    }
 
-  try {
-    const result = await dispatch(req.method, req.params || {});
-    writeResponse({ jsonrpc: "2.0", id: req.id ?? null, result });
-  } catch (err) {
-    writeResponse({
-      jsonrpc: "2.0",
-      id: req.id ?? null,
-      error: { code: -32000, message: err?.message || String(err) },
-    });
-  }
+    try {
+      const result = await dispatch(req.method, req.params || {});
+      writeResponse({ jsonrpc: "2.0", id: req.id ?? null, result });
+    } catch (err) {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: req.id ?? null,
+        error: { code: -32000, message: err?.message || String(err) },
+      });
+    }
+  });
 });
 
 rl.on("close", async () => {
+  await queue;
   await handleCloseSession();
   process.exit(0);
 });

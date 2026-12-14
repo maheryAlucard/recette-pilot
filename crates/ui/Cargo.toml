@@ -17,3 +17,4 @@ recette-browser.workspace = true
 recette-orchestrator.workspace = true
 recette-exporter.workspace = true
 uuid.workspace = true
+tokio.workspace = true
