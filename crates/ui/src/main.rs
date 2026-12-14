@@ -738,7 +738,7 @@ impl RecettePilotApp {
                                 .map_err(|e| e.to_string())
                         }
                         _ => {
-                            let client = GeminiClient::new(api_key, "gemini-2.5-flash")
+                            let client = GeminiClient::new(api_key, "gemini-4-hydrogen")
                                 .map_err(|e| e.to_string())?;
                             planner
                                 .transform_to_test_plan(

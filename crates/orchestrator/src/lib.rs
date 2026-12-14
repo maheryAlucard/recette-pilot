@@ -77,8 +77,8 @@ impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
             provider: LlmProvider::Gemini,
-            planner_model: "gemini-2.5-pro".to_string(),
-            executor_model: "gemini-2.5-flash".to_string(),
+            planner_model: "gemini-4-neon".to_string(),
+            executor_model: "gemini-4-hydrogen".to_string(),
             openai_base_url: None,
             max_steps_per_scenario: 25,
             stall_threshold: 3,
