@@ -58,6 +58,16 @@ pub trait BrowserDriver {
     fn wait_for(&mut self, condition: &str) -> Result<(), BrowserError>;
     fn reload(&mut self) -> Result<PageSnapshot, BrowserError>;
     fn screenshot(&mut self, label: &str) -> Result<String, BrowserError>;
+
+    /// Capture a lightweight viewport JPEG as base64 for on-demand LLM visual inspection.
+    fn capture_viewport_jpeg(&mut self, _quality: u8) -> Result<String, BrowserError> {
+        Err(BrowserError::NotImplemented("capture_viewport_jpeg"))
+    }
+
+    /// Click at viewport pixel coordinates `(x, y)` for non-semantic/canvas elements.
+    fn click_at(&mut self, _x: f64, _y: f64) -> Result<PageSnapshot, BrowserError> {
+        Err(BrowserError::NotImplemented("click_at"))
+    }
 }
 
 #[cfg(test)]

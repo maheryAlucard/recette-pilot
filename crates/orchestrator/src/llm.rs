@@ -11,9 +11,35 @@ const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InlineImage {
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LlmMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<InlineImage>,
+}
+
+impl LlmMessage {
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn user_with_image(content: impl Into<String>, image: InlineImage) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+            images: vec![image],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -35,6 +61,8 @@ pub struct LlmRequest {
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolSpec>,
     pub json_mode: bool,
+    #[serde(default)]
+    pub force_tool_call: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -86,9 +114,18 @@ impl GeminiClient {
                     "assistant" | "model" => "model",
                     _ => "user",
                 };
+                let mut parts = vec![json!({ "text": msg.content })];
+                for img in &msg.images {
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": img.mime_type,
+                            "data": img.data_base64,
+                        }
+                    }));
+                }
                 json!({
                     "role": role,
-                    "parts": [{ "text": msg.content }]
+                    "parts": parts
                 })
             })
             .collect();
@@ -121,13 +158,26 @@ impl GeminiClient {
                 "tools".to_string(),
                 json!([{ "functionDeclarations": declarations }]),
             );
+            if request.force_tool_call {
+                body.insert(
+                    "toolConfig".to_string(),
+                    json!({ "functionCallingConfig": { "mode": "ANY" } }),
+                );
+            }
         }
 
+        let mut gen_config = serde_json::Map::new();
         if request.json_mode {
-            body.insert(
-                "generationConfig".to_string(),
-                json!({ "responseMimeType": "application/json" }),
+            gen_config.insert(
+                "responseMimeType".to_string(),
+                Value::String("application/json".to_string()),
             );
+        }
+        if request.force_tool_call {
+            gen_config.insert("temperature".to_string(), json!(0.1));
+        }
+        if !gen_config.is_empty() {
+            body.insert("generationConfig".to_string(), Value::Object(gen_config));
         }
 
         Value::Object(body)
@@ -257,10 +307,29 @@ impl OpenAiCompatibleClient {
             }));
         }
         for msg in &request.messages {
-            messages.push(json!({
-                "role": msg.role,
-                "content": msg.content
-            }));
+            if msg.images.is_empty() {
+                messages.push(json!({
+                    "role": msg.role,
+                    "content": msg.content
+                }));
+            } else {
+                let mut parts = vec![json!({
+                    "type": "text",
+                    "text": msg.content
+                })];
+                for img in &msg.images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
+                        }
+                    }));
+                }
+                messages.push(json!({
+                    "role": msg.role,
+                    "content": parts
+                }));
+            }
         }
 
         let mut body = serde_json::Map::new();
@@ -283,6 +352,10 @@ impl OpenAiCompatibleClient {
                 })
                 .collect();
             body.insert("tools".to_string(), Value::Array(tools));
+            if request.force_tool_call {
+                body.insert("tool_choice".to_string(), json!("required"));
+                body.insert("temperature".to_string(), json!(0.1));
+            }
         }
 
         if request.json_mode {

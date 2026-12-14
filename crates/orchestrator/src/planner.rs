@@ -79,12 +79,10 @@ impl Planner {
                  and expected_outcomes (array of strings). Return ONLY valid JSON."
                     .to_string(),
             ),
-            messages: vec![LlmMessage {
-                role: "user".to_string(),
-                content: spec_text.to_string(),
-            }],
+            messages: vec![LlmMessage::user(spec_text)],
             tools: Vec::new(),
             json_mode: true,
+            force_tool_call: false,
         };
 
         let response = client.generate(request).await?;
@@ -151,12 +149,10 @@ impl Planner {
                  Return ONLY valid JSON."
                     .to_string(),
             ),
-            messages: vec![LlmMessage {
-                role: "user".to_string(),
-                content: user_content,
-            }],
+            messages: vec![LlmMessage::user(user_content)],
             tools: Vec::new(),
             json_mode: true,
+            force_tool_call: false,
         };
 
         let response = client.generate(request).await?;
@@ -189,13 +185,13 @@ impl Planner {
                  {\"decision\":\"abort_and_classify\",\"reason\":\"...\"}. Return ONLY valid JSON."
                     .to_string(),
             ),
-            messages: vec![LlmMessage {
-                role: "user".to_string(),
-                content: serde_json::to_string(&payload)
+            messages: vec![LlmMessage::user(
+                serde_json::to_string(&payload)
                     .map_err(|e| OrchestratorError::InvalidLlmResponse(e.to_string()))?,
-            }],
+            )],
             tools: Vec::new(),
             json_mode: true,
+            force_tool_call: false,
         };
 
         let response = client.generate(request).await?;
@@ -227,13 +223,13 @@ impl Planner {
                  optional http_status, optional route, optional rationale. Return ONLY valid JSON."
                     .to_string(),
             ),
-            messages: vec![LlmMessage {
-                role: "user".to_string(),
-                content: serde_json::to_string(&payload)
+            messages: vec![LlmMessage::user(
+                serde_json::to_string(&payload)
                     .map_err(|e| OrchestratorError::InvalidLlmResponse(e.to_string()))?,
-            }],
+            )],
             tools: Vec::new(),
             json_mode: true,
+            force_tool_call: false,
         };
 
         let response = client.generate(request).await?;

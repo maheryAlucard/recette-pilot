@@ -6,9 +6,10 @@ pub mod session;
 
 pub use executor::{
     Executor, ExecutorOutcome, ScenarioExecutionResult, browser_tool_specs, detect_human_gate,
+    format_compact_snapshot,
 };
 pub use llm::{
-    GeminiClient, HttpLlmClient, LlmClient, LlmMessage, LlmRequest, LlmResponse,
+    GeminiClient, HttpLlmClient, InlineImage, LlmClient, LlmMessage, LlmRequest, LlmResponse,
     OpenAiCompatibleClient, ToolCall, ToolSpec,
 };
 pub use planner::{
@@ -119,23 +120,30 @@ mod tests {
 
     struct MockLlmClient {
         responses: Mutex<VecDeque<LlmResponse>>,
+        recorded_requests: Mutex<Vec<LlmRequest>>,
     }
 
     impl MockLlmClient {
         fn new(responses: Vec<LlmResponse>) -> Self {
             Self {
                 responses: Mutex::new(VecDeque::from(responses)),
+                recorded_requests: Mutex::new(Vec::new()),
             }
+        }
+
+        fn requests(&self) -> Vec<LlmRequest> {
+            self.recorded_requests.lock().unwrap().clone()
         }
     }
 
     impl LlmClient for MockLlmClient {
         fn generate<'a>(
             &'a self,
-            _request: LlmRequest,
+            request: LlmRequest,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, OrchestratorError>> + Send + 'a>>
         {
             Box::pin(async move {
+                self.recorded_requests.lock().unwrap().push(request);
                 let mut guard = self.responses.lock().unwrap();
                 guard.pop_front().ok_or_else(|| {
                     OrchestratorError::InvalidLlmResponse("No mock response remaining".to_string())
@@ -203,6 +211,16 @@ mod tests {
         fn screenshot(&mut self, label: &str) -> Result<String, BrowserError> {
             self.actions.push(format!("screenshot:{label}"));
             Ok(format!("evidence/{label}.png"))
+        }
+
+        fn capture_viewport_jpeg(&mut self, quality: u8) -> Result<String, BrowserError> {
+            self.actions.push(format!("capture_viewport_jpeg:{quality}"));
+            Ok("ZmFrZS1qcGVn".to_string())
+        }
+
+        fn click_at(&mut self, x: f64, y: f64) -> Result<PageSnapshot, BrowserError> {
+            self.actions.push(format!("click_at:{x},{y}"));
+            Ok(self.snapshot.clone())
         }
     }
 
@@ -566,6 +584,12 @@ mod tests {
         fn screenshot(&mut self, label: &str) -> Result<String, BrowserError> {
             self.inner.screenshot(label)
         }
+        fn capture_viewport_jpeg(&mut self, quality: u8) -> Result<String, BrowserError> {
+            self.inner.capture_viewport_jpeg(quality)
+        }
+        fn click_at(&mut self, x: f64, y: f64) -> Result<PageSnapshot, BrowserError> {
+            self.inner.click_at(x, y)
+        }
     }
 
     #[tokio::test]
@@ -714,5 +738,180 @@ mod tests {
         assert_eq!(plan.scenarios.len(), 1);
         assert_eq!(plan.scenarios[0].id, "SC-01");
         assert!(plan.scenarios[0].capture_screenshot);
+    }
+
+    #[tokio::test]
+    async fn executor_batches_multiple_tool_calls_in_one_turn() {
+        let client = MockLlmClient::new(vec![
+            LlmResponse {
+                text: None,
+                tool_calls: vec![
+                    ToolCall {
+                        name: "fill".to_string(),
+                        arguments: json!({"target": "@0", "value": "qa@example.test"}),
+                    },
+                    ToolCall {
+                        name: "click".to_string(),
+                        arguments: json!({"target": "@1"}),
+                    },
+                ],
+            },
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "complete_scenario".to_string(),
+                    arguments: json!({"summary": "Submitted form in one batch"}),
+                }],
+            },
+        ]);
+
+        let mut driver = MockBrowserDriver::new(sample_snapshot("Sign in"));
+        let (tx, _rx) = mpsc::channel(16);
+        let executor = Executor::new(10, 3);
+
+        let result = executor
+            .run_scenario_with_snapshot(
+                Uuid::new_v4(),
+                "SC-BATCH",
+                "Fill and submit",
+                sample_snapshot("Sign in"),
+                &mut driver,
+                &client,
+                &tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.outcome,
+            ExecutorOutcome::Completed {
+                summary: "Submitted form in one batch".to_string()
+            }
+        );
+        assert_eq!(result.traces.len(), 3);
+        assert_eq!(client.requests().len(), 2);
+        // run_scenario_with_snapshot must NOT perform a redundant initial snapshot() RPC
+        assert_eq!(
+            driver.actions,
+            vec!["fill:@0=qa@example.test", "click:@1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_attaches_vision_on_error_and_inspect_visual() {
+        let client = MockLlmClient::new(vec![
+            // Turn 1: failing click triggers auto-vision capture for Turn 2
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "click".to_string(),
+                    arguments: json!({"target": "@99"}),
+                }],
+            },
+            // Turn 2: sees attached failure JPEG, requests explicit inspect_visual
+            LlmResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    name: "inspect_visual".to_string(),
+                    arguments: json!({"reason": "Check canvas button position"}),
+                }],
+            },
+            // Turn 3: sees inspect_visual JPEG, uses click_at and completes
+            LlmResponse {
+                text: None,
+                tool_calls: vec![
+                    ToolCall {
+                        name: "click_at".to_string(),
+                        arguments: json!({"x": 120.0, "y": 240.0}),
+                    },
+                    ToolCall {
+                        name: "complete_scenario".to_string(),
+                        arguments: json!({"summary": "Clicked canvas via vision"}),
+                    },
+                ],
+            },
+        ]);
+
+        let mut failing_driver = FailingClickDriver {
+            inner: MockBrowserDriver::new(sample_snapshot("Canvas Page")),
+        };
+        let (tx, _rx) = mpsc::channel(16);
+        let executor = Executor::new(10, 3);
+
+        let result = executor
+            .run_scenario(
+                Uuid::new_v4(),
+                "SC-VIS",
+                "Click canvas control",
+                &mut failing_driver,
+                &client,
+                &tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result.outcome,
+            ExecutorOutcome::Completed {
+                summary: "Clicked canvas via vision".to_string()
+            }
+        );
+        let reqs = client.requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].messages[0].images.is_empty());
+        assert_eq!(reqs[1].messages[0].images.len(), 1);
+        assert_eq!(reqs[1].messages[0].images[0].mime_type, "image/jpeg");
+        assert_eq!(reqs[2].messages[0].images.len(), 1);
+        assert!(
+            failing_driver
+                .inner
+                .actions
+                .iter()
+                .any(|a| a == "click_at:120,240")
+        );
+    }
+
+    #[test]
+    fn llm_build_payload_includes_inline_image_and_force_tool_call() {
+        let client = GeminiClient::new("test-key", "gemini-4-hydrogen").unwrap();
+        let req = LlmRequest {
+            system_instruction: Some("Sys".to_string()),
+            messages: vec![LlmMessage::user_with_image(
+                "Inspect page",
+                InlineImage {
+                    mime_type: "image/jpeg".to_string(),
+                    data_base64: "AAAA".to_string(),
+                },
+            )],
+            tools: browser_tool_specs(),
+            json_mode: false,
+            force_tool_call: true,
+        };
+        let payload = client.build_payload(&req);
+        assert_eq!(
+            payload["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+        assert_eq!(payload["generationConfig"]["temperature"], 0.1);
+        assert_eq!(
+            payload["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/jpeg"
+        );
+        assert_eq!(
+            payload["contents"][0]["parts"][1]["inlineData"]["data"],
+            "AAAA"
+        );
+    }
+
+    #[test]
+    fn compact_snapshot_format_is_concise() {
+        let mut snap = sample_snapshot("Login");
+        snap.active_modal = Some("Auth Modal".to_string());
+        snap.alerts = vec!["Invalid password".to_string()];
+        let text = format_compact_snapshot(&snap);
+        assert!(text.contains("URL: https://example.test/login"));
+        assert!(text.contains("Modal: Auth Modal"));
+        assert!(text.contains("Alerts: Invalid password"));
+        assert!(text.contains("[@0] textbox \"Email\" name=email req"));
     }
 }

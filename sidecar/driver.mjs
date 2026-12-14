@@ -66,13 +66,33 @@ function resolveTargetLocator(p, target) {
     const idx = raw.slice(1).trim();
     return p.locator(`[data-rp-idx="${idx}"]`).first();
   }
+  if (/^\d+$/.test(raw)) {
+    return p.locator(`[data-rp-idx="${raw}"]`).first();
+  }
   if (raw.startsWith("label:")) {
     return p.getByLabel(raw.slice("label:".length).trim()).first();
   }
   if (raw.startsWith("text:")) {
     return p.getByText(raw.slice("text:".length).trim()).first();
   }
-  return p.locator(raw).first();
+  if (
+    raw.startsWith("#") ||
+    raw.startsWith(".") ||
+    raw.startsWith("[") ||
+    raw.startsWith("/") ||
+    raw.includes(">") ||
+    raw.includes("=") ||
+    raw.includes(":")
+  ) {
+    return p.locator(raw).first();
+  }
+  const escaped = raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return p
+    .locator(`[name="${escaped}"]`)
+    .or(p.getByLabel(raw))
+    .or(p.getByRole("button", { name: raw }))
+    .or(p.getByText(raw))
+    .first();
 }
 
 async function extractSnapshot(p) {
@@ -125,12 +145,11 @@ async function extractSnapshot(p) {
     const elements = [];
     let idx = 0;
     for (const el of candidates) {
-      const style = window.getComputedStyle(el);
-      if (
-        style.display === "none" ||
-        style.visibility === "hidden" ||
-        el.getAttribute("aria-hidden") === "true"
-      ) {
+      const hidden =
+        typeof el.checkVisibility === "function"
+          ? !el.checkVisibility()
+          : el.offsetParent === null && el.tagName !== "BODY";
+      if (hidden || el.getAttribute("aria-hidden") === "true") {
         continue;
       }
 
@@ -215,6 +234,7 @@ async function handleStartSession(params) {
   resetTelemetry();
 
   const headless = params?.headless ?? true;
+  const actionTimeoutMs = Number(params?.action_timeout_ms ?? 5000);
   evidenceDir = path.resolve(params?.evidence_dir || "./evidence");
   fs.mkdirSync(evidenceDir, { recursive: true });
   allowedOrigins = Array.isArray(params?.allowed_origins)
@@ -255,6 +275,8 @@ async function handleStartSession(params) {
   }
 
   page = await context.newPage();
+  page.setDefaultTimeout(actionTimeoutMs);
+  page.setDefaultNavigationTimeout(20000);
 
   page.on("framenavigated", (frame) => {
     if (frame === page.mainFrame()) {
@@ -442,9 +464,29 @@ async function dispatch(method, params) {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const fileName = `${stamp}-${sanitizeLabel(params?.label)}.png`;
       const filePath = path.join(dir, fileName);
-      await p.screenshot({ path: filePath, fullPage: true });
+      await p.screenshot({ path: filePath, fullPage: Boolean(params?.full_page ?? false) });
       const telemetry = await drainTelemetry();
       return { file_path: filePath, telemetry };
+    }
+    case "capture_viewport_jpeg": {
+      const p = ensurePage();
+      const quality = Math.min(100, Math.max(20, Number(params?.quality ?? 60)));
+      const buf = await p.screenshot({ type: "jpeg", quality, fullPage: false });
+      const telemetry = await drainTelemetry();
+      return { image_base64: buf.toString("base64"), mime_type: "image/jpeg", telemetry };
+    }
+    case "click_at": {
+      const p = ensurePage();
+      const x = Number(params?.x);
+      const y = Number(params?.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new Error("click_at requires finite numeric x and y coordinates");
+      }
+      await p.mouse.click(x, y);
+      await p.waitForLoadState("domcontentloaded").catch(() => {});
+      const snapshot = await extractSnapshot(p);
+      const telemetry = await drainTelemetry();
+      return { snapshot, telemetry };
     }
     default:
       throw new Error(`Unknown RPC method: ${method}`);

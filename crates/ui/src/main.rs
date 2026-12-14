@@ -30,6 +30,19 @@ const DB_RELATIVE_PATH: &str = "data/recettepilot.db";
 const FALLBACK_PLAN_PATH: &str = "data/last_plan.yaml";
 
 const PROVIDERS: [(usize, &str); 2] = [(0, "Gemini API"), (1, "OpenAI-Compatible")];
+const GEMINI_EXECUTOR_MODELS: [(usize, &str); 3] = [
+    (0, "gemini-4-hydrogen (Fast & Balanced)"),
+    (1, "gemini-3.5-flash-lite (Ultra-Fast)"),
+    (2, "gemini-4-neon (High Reasoning)"),
+];
+
+fn gemini_executor_model_id(idx: usize) -> &'static str {
+    match idx {
+        1 => "gemini-3.5-flash-lite",
+        2 => "gemini-4-neon",
+        _ => "gemini-4-hydrogen",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -131,6 +144,7 @@ struct RecettePilotApp {
 
     // Settings / keychain state
     provider_idx: usize,
+    executor_model_idx: usize,
     api_key_input: String,
     status_message: Option<String>,
     error_message: Option<String>,
@@ -165,6 +179,7 @@ impl RecettePilotApp {
             form_run_prefix: "RECETTE-".to_string(),
             form_environment: "staging".to_string(),
             provider_idx: 0,
+            executor_model_idx: 0,
             api_key_input: String::new(),
             status_message: None,
             error_message: None,
@@ -1387,6 +1402,7 @@ impl RecettePilotApp {
         let run_id = Uuid::new_v4();
         let project_id = self.selected_project_id.unwrap_or_else(Uuid::nil);
         let provider_idx = self.provider_idx;
+        let executor_model_idx = self.executor_model_idx;
         let headless = self.live_runner.headless;
         let record_video = self.live_runner.record_video;
         let accounts = plan.accounts.clone();
@@ -1484,7 +1500,10 @@ impl RecettePilotApp {
                             return;
                         }
                     },
-                    _ => match GeminiClient::new(api_key, "gemini-4-hydrogen") {
+                    _ => match GeminiClient::new(
+                        api_key,
+                        gemini_executor_model_id(executor_model_idx),
+                    ) {
                         Ok(c) => Box::new(c),
                         Err(err) => {
                             let _ = tx
@@ -1573,25 +1592,28 @@ impl RecettePilotApp {
                         base_url.clone()
                     };
 
-                    if let Err(err) = driver.navigate(&target_url) {
-                        failed += 1;
-                        let _ = tx
-                            .send(RunnerEvent::Log {
-                                level: "error".to_string(),
-                                message: format!("[SCENARIO_STATUS:{}:Failed]", scen.id),
-                            })
-                            .await;
-                        let _ = tx
-                            .send(RunnerEvent::Log {
-                                level: "error".to_string(),
-                                message: format!(
-                                    "Initial navigation to '{target_url}' failed for {}: {err}",
-                                    scen.id
-                                ),
-                            })
-                            .await;
-                        continue;
-                    }
+                    let initial_snapshot = match driver.navigate(&target_url) {
+                        Ok(snap) => snap,
+                        Err(err) => {
+                            failed += 1;
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "error".to_string(),
+                                    message: format!("[SCENARIO_STATUS:{}:Failed]", scen.id),
+                                })
+                                .await;
+                            let _ = tx
+                                .send(RunnerEvent::Log {
+                                    level: "error".to_string(),
+                                    message: format!(
+                                        "Initial navigation to '{target_url}' failed for {}: {err}",
+                                        scen.id
+                                    ),
+                                })
+                                .await;
+                            continue;
+                        }
+                    };
 
                     let mut objective_parts = vec![format!("Title: {}", scen.title)];
                     if !scen.routes.is_empty() {
@@ -1619,10 +1641,11 @@ impl RecettePilotApp {
                     let objective = objective_parts.join("\n\n");
 
                     match executor
-                        .run_scenario(
+                        .run_scenario_with_snapshot(
                             run_id,
                             &scen.id,
                             &objective,
+                            initial_snapshot,
                             &mut driver,
                             client_box.as_ref(),
                             &tx,
@@ -2423,6 +2446,14 @@ impl RecettePilotApp {
                     .aria_label("LLM Provider")
                     .response()
             });
+
+            if self.provider_idx == 0 {
+                ui.field("Live Runner Model (Gemini)").children(|ui| {
+                    ui.select(&mut self.executor_model_idx, &GEMINI_EXECUTOR_MODELS)
+                        .aria_label("Live Runner Model")
+                        .response()
+                });
+            }
 
             ui.field("API Key (stored in OS Keychain)").children(|ui| {
                 ui.text_input(&mut self.api_key_input)

@@ -18,6 +18,7 @@ pub struct SidecarConfig {
     pub headless: bool,
     pub record_video: bool,
     pub allowed_origins: Vec<String>,
+    pub action_timeout_ms: u64,
 }
 
 impl SidecarConfig {
@@ -29,6 +30,7 @@ impl SidecarConfig {
             headless: true,
             record_video: false,
             allowed_origins: Vec::new(),
+            action_timeout_ms: 5000,
         }
     }
 }
@@ -82,6 +84,13 @@ struct WaitActionResult {
 #[derive(Debug, Deserialize)]
 struct ScreenshotActionResult {
     file_path: String,
+    #[serde(default)]
+    telemetry: TelemetryDelta,
+}
+
+#[derive(Debug, Deserialize)]
+struct ViewportJpegResult {
+    image_base64: String,
     #[serde(default)]
     telemetry: TelemetryDelta,
 }
@@ -143,6 +152,7 @@ impl PlaywrightSidecarDriver {
                 "evidence_dir": config.evidence_dir.to_string_lossy(),
                 "record_video": config.record_video,
                 "allowed_origins": config.allowed_origins,
+                "action_timeout_ms": config.action_timeout_ms,
             }),
         )?;
 
@@ -312,6 +322,18 @@ impl BrowserDriver for PlaywrightSidecarDriver {
         self.ingest_telemetry(parsed.telemetry);
         let verified = self.facts.record_screenshot(label, &parsed.file_path)?;
         Ok(verified.file_path.to_string_lossy().to_string())
+    }
+
+    fn capture_viewport_jpeg(&mut self, quality: u8) -> Result<String, BrowserError> {
+        let val = self.call("capture_viewport_jpeg", json!({ "quality": quality }))?;
+        let parsed: ViewportJpegResult = serde_json::from_value(val)
+            .map_err(|e| BrowserError::Protocol(format!("Decode viewport jpeg response: {e}")))?;
+        self.ingest_telemetry(parsed.telemetry);
+        Ok(parsed.image_base64)
+    }
+
+    fn click_at(&mut self, x: f64, y: f64) -> Result<PageSnapshot, BrowserError> {
+        self.call_snapshot_action("click_at", json!({ "x": x, "y": y }))
     }
 }
 

@@ -121,6 +121,24 @@ fn sidecar_captures_snapshot_http_500_console_error_and_verified_screenshot() {
         .expect("input present after fill");
     assert_eq!(filled_input.value.as_deref(), Some("RECETTE-001"));
 
+    // Verify bare numeric index targeting works (element 0 is Invoice Ref input)
+    let after_idx_fill = driver
+        .fill(&filled_input.index.to_string(), "RECETTE-002")
+        .expect("fill by bare numeric index");
+    let re_filled = after_idx_fill
+        .elements
+        .iter()
+        .find(|e| e.index == filled_input.index)
+        .expect("input present after bare index fill");
+    assert_eq!(re_filled.value.as_deref(), Some("RECETTE-002"));
+
+    // Verify on-demand viewport JPEG and click_at coordinate fallback
+    let jpeg_b64 = driver
+        .capture_viewport_jpeg(60)
+        .expect("capture viewport jpeg");
+    assert!(!jpeg_b64.is_empty());
+    let _after_click_at = driver.click_at(10.0, 10.0).expect("click_at coordinate");
+
     driver.click("#submit-btn").expect("click Submit");
     driver.wait_for("text:Done:500").expect("wait for Done:500");
 
