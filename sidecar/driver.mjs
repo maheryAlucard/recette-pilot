@@ -407,6 +407,10 @@ async function dispatch(method, params) {
       const p = ensurePage();
       const loc = resolveTargetLocator(p, params.target);
       await loc.fill(String(params.value ?? ""));
+      if (params?.skip_snapshot === true) {
+        const telemetry = await drainTelemetry();
+        return { ok: true, telemetry };
+      }
       const snapshot = await extractSnapshot(p);
       const telemetry = await drainTelemetry();
       return { snapshot, telemetry };
@@ -415,6 +419,10 @@ async function dispatch(method, params) {
       const p = ensurePage();
       const loc = resolveTargetLocator(p, params.target);
       await loc.selectOption(String(params.option ?? ""));
+      if (params?.skip_snapshot === true) {
+        const telemetry = await drainTelemetry();
+        return { ok: true, telemetry };
+      }
       const snapshot = await extractSnapshot(p);
       const telemetry = await drainTelemetry();
       return { snapshot, telemetry };
@@ -422,6 +430,10 @@ async function dispatch(method, params) {
     case "press": {
       const p = ensurePage();
       await p.keyboard.press(String(params.key));
+      if (params?.skip_snapshot === true) {
+        const telemetry = await drainTelemetry();
+        return { ok: true, telemetry };
+      }
       const snapshot = await extractSnapshot(p);
       const telemetry = await drainTelemetry();
       return { snapshot, telemetry };

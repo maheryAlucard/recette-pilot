@@ -121,6 +121,11 @@ fn sidecar_captures_snapshot_http_500_console_error_and_verified_screenshot() {
         .expect("input present after fill");
     assert_eq!(filled_input.value.as_deref(), Some("RECETTE-001"));
 
+    // Verify mid-batch skip_snapshot works without error
+    driver
+        .fill_no_snapshot(&filled_input.index.to_string(), "RECETTE-003")
+        .expect("fill_no_snapshot by bare numeric index");
+
     // Verify bare numeric index targeting works (element 0 is Invoice Ref input)
     let after_idx_fill = driver
         .fill(&filled_input.index.to_string(), "RECETTE-002")

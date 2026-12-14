@@ -63,6 +63,8 @@ pub struct LlmRequest {
     pub json_mode: bool,
     #[serde(default)]
     pub force_tool_call: bool,
+    #[serde(default)]
+    pub thinking_level: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -176,6 +178,14 @@ impl GeminiClient {
         if request.force_tool_call {
             gen_config.insert("temperature".to_string(), json!(0.1));
         }
+        if let Some(level) = &request.thinking_level
+            && !level.trim().is_empty()
+        {
+            gen_config.insert(
+                "thinkingConfig".to_string(),
+                json!({ "thinkingLevel": level }),
+            );
+        }
         if !gen_config.is_empty() {
             body.insert("generationConfig".to_string(), Value::Object(gen_config));
         }
@@ -236,31 +246,48 @@ impl LlmClient for GeminiClient {
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, OrchestratorError>> + Send + 'a>> {
         Box::pin(async move {
             let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
-            let payload = self.build_payload(&request);
-            let response = self
-                .http
-                .post(&url)
-                .header("x-goog-api-key", &self.api_key)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| OrchestratorError::Http(e.to_string()))?;
+            let mut active_request = request;
 
-            let status = response.status();
-            let raw_text = response
-                .text()
-                .await
-                .map_err(|e| OrchestratorError::Http(e.to_string()))?;
+            for attempt in 0..2 {
+                let payload = self.build_payload(&active_request);
+                let response = self
+                    .http
+                    .post(&url)
+                    .header("x-goog-api-key", &self.api_key)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| OrchestratorError::Http(e.to_string()))?;
 
-            if !status.is_success() {
+                let status = response.status();
+                let raw_text = response
+                    .text()
+                    .await
+                    .map_err(|e| OrchestratorError::Http(e.to_string()))?;
+
+                if status.is_success() {
+                    let json_val: Value = serde_json::from_str(&raw_text)
+                        .map_err(|e| OrchestratorError::InvalidLlmResponse(e.to_string()))?;
+                    return Self::parse_response_payload(&json_val);
+                }
+
+                if attempt == 0
+                    && status.as_u16() == 400
+                    && active_request.thinking_level.is_some()
+                    && (raw_text.contains("thinkingConfig") || raw_text.contains("thinkingLevel"))
+                {
+                    active_request.thinking_level = None;
+                    continue;
+                }
+
                 return Err(OrchestratorError::LlmApi(format!(
                     "Gemini HTTP {status}: {raw_text}"
                 )));
             }
 
-            let json_val: Value = serde_json::from_str(&raw_text)
-                .map_err(|e| OrchestratorError::InvalidLlmResponse(e.to_string()))?;
-            Self::parse_response_payload(&json_val)
+            Err(OrchestratorError::LlmApi(
+                "Gemini request failed after retry".to_string(),
+            ))
         })
     }
 }

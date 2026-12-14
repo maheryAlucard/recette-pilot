@@ -355,6 +355,7 @@ impl Executor {
                 tools: tools.clone(),
                 json_mode: false,
                 force_tool_call: true,
+                thinking_level: Some("minimal".to_string()),
             };
 
             let response = client.generate(request).await?;
@@ -370,7 +371,10 @@ impl Executor {
                 });
             }
 
-            for call in response.tool_calls {
+            let batch_len = response.tool_calls.len();
+            let mut snapshot_dirty = false;
+
+            for (batch_idx, call) in response.tool_calls.into_iter().enumerate() {
                 if step_idx >= self.max_steps {
                     return Ok(ScenarioExecutionResult {
                         scenario_code: scenario_code.to_string(),
@@ -500,13 +504,37 @@ impl Executor {
                 }
 
                 let url_before = current_snapshot.url.clone();
+                let is_mid_batch_form = batch_idx + 1 < batch_len
+                    && matches!(call.name.as_str(), "fill" | "select" | "press");
                 let started = Instant::now();
-                let exec_outcome =
-                    execute_browser_tool(&call, driver, &mut current_snapshot, &mut screenshots);
+                let exec_outcome = execute_browser_tool(
+                    &call,
+                    driver,
+                    &mut current_snapshot,
+                    &mut screenshots,
+                    is_mid_batch_form,
+                );
                 let elapsed_ms = started.elapsed().as_millis() as i64;
 
                 let (status, observed) = match exec_outcome {
-                    Ok(obs) => ("ok".to_string(), obs),
+                    Ok(obs) => {
+                        if is_mid_batch_form {
+                            snapshot_dirty = true;
+                        } else if matches!(
+                            call.name.as_str(),
+                            "navigate"
+                                | "snapshot"
+                                | "click"
+                                | "fill"
+                                | "select"
+                                | "press"
+                                | "reload"
+                                | "click_at"
+                        ) {
+                            snapshot_dirty = false;
+                        }
+                        ("ok".to_string(), obs)
+                    }
                     Err(err) => ("error".to_string(), err.to_string()),
                 };
 
@@ -567,6 +595,12 @@ impl Executor {
                     break;
                 }
             }
+
+            if snapshot_dirty
+                && let Ok(snap) = driver.snapshot()
+            {
+                current_snapshot = snap;
+            }
         }
 
         Ok(ScenarioExecutionResult {
@@ -593,6 +627,7 @@ fn execute_browser_tool(
     driver: &mut dyn BrowserDriver,
     current_snapshot: &mut PageSnapshot,
     screenshots: &mut Vec<String>,
+    skip_snapshot: bool,
 ) -> Result<String, OrchestratorError> {
     match call.name.as_str() {
         "navigate" => {
@@ -622,25 +657,31 @@ fn execute_browser_tool(
         "fill" => {
             let target = required_str(&call.arguments, "target")?;
             let value = required_str(&call.arguments, "value")?;
-            let snap = driver.fill(&target, &value)?;
-            let obs = format!("Filled '{target}'");
-            *current_snapshot = snap;
-            Ok(obs)
+            if skip_snapshot {
+                driver.fill_no_snapshot(&target, &value)?;
+            } else {
+                *current_snapshot = driver.fill(&target, &value)?;
+            }
+            Ok(format!("Filled '{target}'"))
         }
         "select" => {
             let target = required_str(&call.arguments, "target")?;
             let option = required_str(&call.arguments, "option")?;
-            let snap = driver.select(&target, &option)?;
-            let obs = format!("Selected '{option}' in '{target}'");
-            *current_snapshot = snap;
-            Ok(obs)
+            if skip_snapshot {
+                driver.select_no_snapshot(&target, &option)?;
+            } else {
+                *current_snapshot = driver.select(&target, &option)?;
+            }
+            Ok(format!("Selected '{option}' in '{target}'"))
         }
         "press" => {
             let key = required_str(&call.arguments, "key")?;
-            let snap = driver.press(&key)?;
-            let obs = format!("Pressed '{key}'");
-            *current_snapshot = snap;
-            Ok(obs)
+            if skip_snapshot {
+                driver.press_no_snapshot(&key)?;
+            } else {
+                *current_snapshot = driver.press(&key)?;
+            }
+            Ok(format!("Pressed '{key}'"))
         }
         "wait_for" => {
             let condition = required_str(&call.arguments, "condition")?;

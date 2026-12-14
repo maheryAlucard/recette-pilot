@@ -83,6 +83,7 @@ impl Planner {
             tools: Vec::new(),
             json_mode: true,
             force_tool_call: false,
+            thinking_level: None,
         };
 
         let response = client.generate(request).await?;
@@ -153,6 +154,7 @@ impl Planner {
             tools: Vec::new(),
             json_mode: true,
             force_tool_call: false,
+            thinking_level: None,
         };
 
         let response = client.generate(request).await?;
@@ -192,6 +194,7 @@ impl Planner {
             tools: Vec::new(),
             json_mode: true,
             force_tool_call: false,
+            thinking_level: None,
         };
 
         let response = client.generate(request).await?;
@@ -230,6 +233,7 @@ impl Planner {
             tools: Vec::new(),
             json_mode: true,
             force_tool_call: false,
+            thinking_level: None,
         };
 
         let response = client.generate(request).await?;

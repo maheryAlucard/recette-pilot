@@ -886,6 +886,7 @@ mod tests {
             tools: browser_tool_specs(),
             json_mode: false,
             force_tool_call: true,
+            thinking_level: Some("minimal".to_string()),
         };
         let payload = client.build_payload(&req);
         assert_eq!(
@@ -893,6 +894,10 @@ mod tests {
             "ANY"
         );
         assert_eq!(payload["generationConfig"]["temperature"], 0.1);
+        assert_eq!(
+            payload["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "minimal"
+        );
         assert_eq!(
             payload["contents"][0]["parts"][1]["inlineData"]["mimeType"],
             "image/jpeg"

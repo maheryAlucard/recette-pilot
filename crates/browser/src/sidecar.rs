@@ -335,6 +335,36 @@ impl BrowserDriver for PlaywrightSidecarDriver {
     fn click_at(&mut self, x: f64, y: f64) -> Result<PageSnapshot, BrowserError> {
         self.call_snapshot_action("click_at", json!({ "x": x, "y": y }))
     }
+
+    fn fill_no_snapshot(&mut self, target: &str, value: &str) -> Result<(), BrowserError> {
+        let val = self.call(
+            "fill",
+            json!({ "target": target, "value": value, "skip_snapshot": true }),
+        )?;
+        let parsed: WaitActionResult = serde_json::from_value(val)
+            .map_err(|e| BrowserError::Protocol(format!("Decode fill response: {e}")))?;
+        self.ingest_telemetry(parsed.telemetry);
+        Ok(())
+    }
+
+    fn select_no_snapshot(&mut self, target: &str, option: &str) -> Result<(), BrowserError> {
+        let val = self.call(
+            "select",
+            json!({ "target": target, "option": option, "skip_snapshot": true }),
+        )?;
+        let parsed: WaitActionResult = serde_json::from_value(val)
+            .map_err(|e| BrowserError::Protocol(format!("Decode select response: {e}")))?;
+        self.ingest_telemetry(parsed.telemetry);
+        Ok(())
+    }
+
+    fn press_no_snapshot(&mut self, key: &str) -> Result<(), BrowserError> {
+        let val = self.call("press", json!({ "key": key, "skip_snapshot": true }))?;
+        let parsed: WaitActionResult = serde_json::from_value(val)
+            .map_err(|e| BrowserError::Protocol(format!("Decode press response: {e}")))?;
+        self.ingest_telemetry(parsed.telemetry);
+        Ok(())
+    }
 }
 
 impl Drop for PlaywrightSidecarDriver {

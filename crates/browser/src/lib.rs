@@ -68,6 +68,21 @@ pub trait BrowserDriver {
     fn click_at(&mut self, _x: f64, _y: f64) -> Result<PageSnapshot, BrowserError> {
         Err(BrowserError::NotImplemented("click_at"))
     }
+
+    /// Fill an input without capturing a DOM snapshot (used mid-batch for speed).
+    fn fill_no_snapshot(&mut self, target: &str, value: &str) -> Result<(), BrowserError> {
+        self.fill(target, value).map(|_| ())
+    }
+
+    /// Select an option without capturing a DOM snapshot (used mid-batch for speed).
+    fn select_no_snapshot(&mut self, target: &str, option: &str) -> Result<(), BrowserError> {
+        self.select(target, option).map(|_| ())
+    }
+
+    /// Press a key without capturing a DOM snapshot (used mid-batch for speed).
+    fn press_no_snapshot(&mut self, key: &str) -> Result<(), BrowserError> {
+        self.press(key).map(|_| ())
+    }
 }
 
 #[cfg(test)]

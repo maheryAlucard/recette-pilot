@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 
 use cpui::{App, IconName, Options, Style, Tone, Ui};
 use recette_browser::{BrowserDriver, PlaywrightSidecarDriver, SidecarConfig};
@@ -10,7 +10,8 @@ use recette_core::{
     ScenarioSpec, TestPlan, TestSuite,
 };
 use recette_orchestrator::{
-    Executor, ExecutorOutcome, GeminiClient, OpenAiCompatibleClient, Planner, RoleSessionManager,
+    Executor, ExecutorOutcome, GeminiClient, OpenAiCompatibleClient, Planner, ReplayOutcome,
+    ReplayRunner, ReplayStep, RoleSessionManager,
 };
 use recette_storage::{KeyringSecretStore, SecretStore, Storage};
 use tokio::sync::mpsc;
@@ -31,16 +32,16 @@ const FALLBACK_PLAN_PATH: &str = "data/last_plan.yaml";
 
 const PROVIDERS: [(usize, &str); 2] = [(0, "Gemini API"), (1, "OpenAI-Compatible")];
 const GEMINI_EXECUTOR_MODELS: [(usize, &str); 3] = [
-    (0, "gemini-4-hydrogen (Fast & Balanced)"),
-    (1, "gemini-3.5-flash-lite (Ultra-Fast)"),
+    (0, "gemini-3.5-flash-lite (Ultra-Fast — Default)"),
+    (1, "gemini-4-hydrogen (Fast & Balanced)"),
     (2, "gemini-4-neon (High Reasoning)"),
 ];
 
 fn gemini_executor_model_id(idx: usize) -> &'static str {
     match idx {
-        1 => "gemini-3.5-flash-lite",
+        1 => "gemini-4-hydrogen",
         2 => "gemini-4-neon",
-        _ => "gemini-4-hydrogen",
+        _ => "gemini-3.5-flash-lite",
     }
 }
 
@@ -91,6 +92,8 @@ struct LiveRunnerState {
     cancel_flag: Option<Arc<AtomicBool>>,
     headless: bool,
     record_video: bool,
+    replay_mode: bool,
+    recorded_replays: Arc<Mutex<BTreeMap<String, Vec<ReplayStep>>>>,
     selected_scenario_ids: BTreeSet<String>,
     scenario_statuses: BTreeMap<String, String>,
     current_scenario_id: Option<String>,
@@ -112,6 +115,8 @@ impl Default for LiveRunnerState {
             cancel_flag: None,
             headless: false,
             record_video: false,
+            replay_mode: false,
+            recorded_replays: Arc::new(Mutex::new(BTreeMap::new())),
             selected_scenario_ids: BTreeSet::new(),
             scenario_statuses: BTreeMap::new(),
             current_scenario_id: None,
@@ -1405,6 +1410,9 @@ impl RecettePilotApp {
         let executor_model_idx = self.executor_model_idx;
         let headless = self.live_runner.headless;
         let record_video = self.live_runner.record_video;
+        let replay_mode = self.live_runner.replay_mode;
+        let recorded_replays = Arc::clone(&self.live_runner.recorded_replays);
+        let replay_vars = plan.resolve_variables(&BTreeMap::new());
         let accounts = plan.accounts.clone();
 
         let (tx, rx) = mpsc::channel::<RunnerEvent>(256);
@@ -1640,6 +1648,144 @@ impl RecettePilotApp {
                     }
                     let objective = objective_parts.join("\n\n");
 
+                    let cached_steps = if replay_mode {
+                        recorded_replays
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&scen.id).cloned())
+                            .filter(|steps| !steps.is_empty())
+                    } else {
+                        None
+                    };
+
+                    if let Some(steps) = cached_steps {
+                        let _ = tx
+                            .send(RunnerEvent::Log {
+                                level: "info".to_string(),
+                                message: format!(
+                                    "[{}] Replaying {} cached steps deterministically (0 LLM calls)...",
+                                    scen.id,
+                                    steps.len()
+                                ),
+                            })
+                            .await;
+                        let replay_runner = ReplayRunner::new(executor.clone());
+                        match replay_runner
+                            .replay_scenario(
+                                run_id,
+                                &scen.id,
+                                &objective,
+                                &steps,
+                                &replay_vars,
+                                &mut driver,
+                                Some(client_box.as_ref()),
+                                &tx,
+                            )
+                            .await
+                        {
+                            Ok(outcome) => {
+                                let status_label = match outcome {
+                                    ReplayOutcome::ReplayedDeterministically { steps_executed } => {
+                                        passed += 1;
+                                        let _ = tx
+                                            .send(RunnerEvent::Log {
+                                                level: "info".to_string(),
+                                                message: format!(
+                                                    "{} replayed deterministically ({steps_executed} steps, 0 LLM calls)",
+                                                    scen.id
+                                                ),
+                                            })
+                                            .await;
+                                        "Passed"
+                                    }
+                                    ReplayOutcome::ReplayedWithAiFallback {
+                                        deterministic_steps,
+                                        fallback_outcome,
+                                    } => match fallback_outcome {
+                                        ExecutorOutcome::Completed { summary } => {
+                                            passed += 1;
+                                            let _ = tx
+                                                .send(RunnerEvent::Log {
+                                                    level: "info".to_string(),
+                                                    message: format!(
+                                                        "{} passed after {deterministic_steps} replay steps + AI fallback: {summary}",
+                                                        scen.id
+                                                    ),
+                                                })
+                                                .await;
+                                            "Passed"
+                                        }
+                                        ExecutorOutcome::PausedForHuman { .. } => {
+                                            paused += 1;
+                                            "Paused"
+                                        }
+                                        ExecutorOutcome::Stalled { .. } => {
+                                            failed += 1;
+                                            "Stalled"
+                                        }
+                                        ExecutorOutcome::BudgetExhausted { .. }
+                                        | ExecutorOutcome::Failed { .. } => {
+                                            failed += 1;
+                                            "Failed"
+                                        }
+                                    },
+                                    ReplayOutcome::Failed { step_index, reason } => {
+                                        failed += 1;
+                                        let _ = tx
+                                            .send(RunnerEvent::Log {
+                                                level: "error".to_string(),
+                                                message: format!(
+                                                    "{} replay failed at step {step_index}: {reason}",
+                                                    scen.id
+                                                ),
+                                            })
+                                            .await;
+                                        "Failed"
+                                    }
+                                };
+                                let _ = tx
+                                    .send(RunnerEvent::Log {
+                                        level: "info".to_string(),
+                                        message: format!("[SCENARIO_STATUS:{}:{status_label}]", scen.id),
+                                    })
+                                    .await;
+                                if scen.capture_screenshot
+                                    && let Ok(path) = driver.screenshot(&scen.id)
+                                {
+                                    let sha256 = driver
+                                        .verified_screenshots()
+                                        .last()
+                                        .map(|s| s.sha256.clone())
+                                        .unwrap_or_default();
+                                    let _ = tx
+                                        .send(RunnerEvent::ScreenshotCaptured {
+                                            run_id,
+                                            label: scen.id.clone(),
+                                            file_path: path,
+                                            sha256,
+                                        })
+                                        .await;
+                                }
+                            }
+                            Err(err) => {
+                                failed += 1;
+                                let _ = tx
+                                    .send(RunnerEvent::Log {
+                                        level: "error".to_string(),
+                                        message: format!("[SCENARIO_STATUS:{}:Failed]", scen.id),
+                                    })
+                                    .await;
+                                let _ = tx
+                                    .send(RunnerEvent::Log {
+                                        level: "error".to_string(),
+                                        message: format!("{} replay error: {err}", scen.id),
+                                    })
+                                    .await;
+                            }
+                        }
+                        continue;
+                    }
+
                     match executor
                         .run_scenario_with_snapshot(
                             run_id,
@@ -1656,6 +1802,36 @@ impl RecettePilotApp {
                             let status_label = match &res.outcome {
                                 ExecutorOutcome::Completed { summary } => {
                                     passed += 1;
+                                    let replay_steps: Vec<ReplayStep> = res
+                                        .traces
+                                        .iter()
+                                        .filter(|t| {
+                                            t.status == "ok"
+                                                && matches!(
+                                                    t.action.as_str(),
+                                                    "navigate"
+                                                        | "snapshot"
+                                                        | "click"
+                                                        | "fill"
+                                                        | "select"
+                                                        | "press"
+                                                        | "wait_for"
+                                                        | "reload"
+                                                        | "screenshot"
+                                                )
+                                        })
+                                        .map(|t| ReplayStep {
+                                            index: t.step_index,
+                                            action: t.action.clone(),
+                                            target: t.target.clone(),
+                                            value: t.value.clone(),
+                                        })
+                                        .collect();
+                                    if !replay_steps.is_empty()
+                                        && let Ok(mut map) = recorded_replays.lock()
+                                    {
+                                        map.insert(scen.id.clone(), replay_steps);
+                                    }
                                     let _ = tx
                                         .send(RunnerEvent::Log {
                                             level: "info".to_string(),
@@ -2036,6 +2212,26 @@ impl RecettePilotApp {
                             .clicked()
                         {
                             self.live_runner.record_video = !self.live_runner.record_video;
+                        }
+                        let cached_count = self
+                            .live_runner
+                            .recorded_replays
+                            .lock()
+                            .map(|m| m.len())
+                            .unwrap_or(0);
+                        let replay_label = if self.live_runner.replay_mode {
+                            format!("Replay: ON ({cached_count})")
+                        } else {
+                            format!("Replay: OFF ({cached_count})")
+                        };
+                        if ui
+                            .button(replay_label)
+                            .outline()
+                            .small()
+                            .disabled(is_running)
+                            .clicked()
+                        {
+                            self.live_runner.replay_mode = !self.live_runner.replay_mode;
                         }
                     });
                 });
