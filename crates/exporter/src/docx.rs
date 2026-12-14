@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use docx_rs::{Docx, Paragraph, Pic, Run, Shading, Table, TableCell, TableRow};
+use docx_rs::{Docx, Footer, Header, Paragraph, Pic, Run, Shading, Table, TableCell, TableRow};
 use recette_core::{Anomaly, FindingSeverity};
 
 use crate::model::{ExportError, RecetteReportData, ScenarioReportRow};
@@ -55,6 +55,12 @@ pub fn validate_report_for_docx(data: &RecetteReportData) -> Result<(), ExportEr
         texts.push(&cr.rationale);
         texts.push(&cr.status);
     }
+    if let Some(header) = &data.branding.header_text {
+        texts.push(header);
+    }
+    if let Some(footer) = &data.branding.footer_text {
+        texts.push(footer);
+    }
 
     let mut violations: Vec<SanitizationViolation> = Vec::new();
     for text in texts {
@@ -78,12 +84,33 @@ pub fn write_client_docx(
     validate_report_for_docx(data)?;
 
     let kpi = data.kpi_summary();
+    let accent = data.branding.accent_color_hex.trim_start_matches('#');
+    let accent_hex = if accent.len() == 6 { accent } else { "1A73E8" };
     let mut docx = Docx::new();
 
+    if let Some(header_text) = &data.branding.header_text {
+        docx = docx.header(Header::new().add_paragraph(body_paragraph(header_text)));
+    }
+    if let Some(footer_text) = &data.branding.footer_text {
+        docx = docx.footer(Footer::new().add_paragraph(body_paragraph(footer_text)));
+    }
+
+    if let Some(logo_path) = &data.branding.logo_path {
+        let logo_bytes = std::fs::read(logo_path).map_err(|e| {
+            ExportError::Io(format!(
+                "Failed to read branding logo '{}': {e}",
+                logo_path.display()
+            ))
+        })?;
+        let logo = Pic::new(&logo_bytes);
+        docx = docx.add_paragraph(Paragraph::new().add_run(Run::new().add_image(logo)));
+    }
+
     // Cover Header
-    docx = docx.add_paragraph(heading_paragraph(
+    docx = docx.add_paragraph(heading_paragraph_colored(
         &format!("Rapport de Recette — {}", data.project_name),
         36,
+        accent_hex,
     ));
     docx = docx.add_paragraph(body_paragraph(&format!(
         "URL cible : {} | Environnement : {} | Date : {}",
@@ -92,7 +119,7 @@ pub fn write_client_docx(
 
     // Cover Metadata Table
     let meta_table = Table::new(vec![
-        table_header_row(&["Paramètre", "Valeur"]),
+        table_header_row(&["Paramètre", "Valeur"], accent_hex),
         table_text_row(&["Projet", &data.project_name]),
         table_text_row(&["URL cible", &data.target_url]),
         table_text_row(&["Environnement", &data.environment]),
@@ -103,9 +130,16 @@ pub fn write_client_docx(
     docx = docx.add_table(meta_table);
 
     // 1. Executive Summary
-    docx = docx.add_paragraph(heading_paragraph("1. Synthèse exécutive", 28));
+    docx = docx.add_paragraph(heading_paragraph_colored(
+        "1. Synthèse exécutive",
+        28,
+        accent_hex,
+    ));
     let kpi_table = Table::new(vec![
-        table_header_row(&["Total exécutés", "Conformes", "Anomalies", "Bloquants"]),
+        table_header_row(
+            &["Total exécutés", "Conformes", "Anomalies", "Bloquants"],
+            accent_hex,
+        ),
         TableRow::new(vec![
             shaded_cell(&kpi.total.to_string(), "F1F3F4", "202124"),
             shaded_cell(&kpi.conformes.to_string(), "E6F4EA", "137333"),
@@ -117,14 +151,21 @@ pub fn write_client_docx(
     docx = docx.add_paragraph(body_paragraph(&data.executive_narrative));
 
     // 2. Test Data & Final State
-    docx = docx.add_paragraph(heading_paragraph("2. Données de test & État final", 28));
+    docx = docx.add_paragraph(heading_paragraph_colored(
+        "2. Données de test & État final",
+        28,
+        accent_hex,
+    ));
     if data.registry.entities.is_empty() && data.registry.balances.is_empty() {
         docx = docx.add_paragraph(body_paragraph(
             "Aucune donnée de référence enregistrée sur cette session.",
         ));
     } else {
         if !data.registry.entities.is_empty() {
-            let mut entity_rows = vec![table_header_row(&["Type", "Identifiant", "Code", "Référence"])];
+            let mut entity_rows = vec![table_header_row(
+                &["Type", "Identifiant", "Code", "Référence"],
+                accent_hex,
+            )];
             for ent in &data.registry.entities {
                 entity_rows.push(table_text_row(&[
                     &ent.entity_type,
@@ -137,13 +178,10 @@ pub fn write_client_docx(
         }
 
         if !data.registry.balances.is_empty() {
-            let mut bal_rows = vec![table_header_row(&[
-                "Indicateur",
-                "Unité",
-                "Avant",
-                "Après",
-                "Variation",
-            ])];
+            let mut bal_rows = vec![table_header_row(
+                &["Indicateur", "Unité", "Avant", "Après", "Variation"],
+                accent_hex,
+            )];
             for bal in &data.registry.balances {
                 bal_rows.push(table_text_row(&[
                     &bal.label,
@@ -158,20 +196,22 @@ pub fn write_client_docx(
     }
 
     // 3. Detailed Results by Module
-    docx = docx.add_paragraph(heading_paragraph("3. Résultats détaillés par module", 28));
+    docx = docx.add_paragraph(heading_paragraph_colored(
+        "3. Résultats détaillés par module",
+        28,
+        accent_hex,
+    ));
     let mut grouped: BTreeMap<&str, Vec<&ScenarioReportRow>> = BTreeMap::new();
     for scen in &data.scenarios {
         grouped.entry(scen.module.as_str()).or_default().push(scen);
     }
 
     for (module_name, rows) in grouped {
-        docx = docx.add_paragraph(heading_paragraph(module_name, 24));
-        let mut table_rows = vec![table_header_row(&[
-            "ID",
-            "Scénario",
-            "Statut",
-            "Résultats & Observations",
-        ])];
+        docx = docx.add_paragraph(heading_paragraph_colored(module_name, 24, accent_hex));
+        let mut table_rows = vec![table_header_row(
+            &["ID", "Scénario", "Statut", "Résultats & Observations"],
+            accent_hex,
+        )];
         for row in rows {
             table_rows.push(TableRow::new(vec![
                 plain_cell(&row.id),
@@ -188,7 +228,11 @@ pub fn write_client_docx(
     }
 
     // 4. Embedded Screenshots
-    docx = docx.add_paragraph(heading_paragraph("4. Captures d'écran justificatives", 28));
+    docx = docx.add_paragraph(heading_paragraph_colored(
+        "4. Captures d'écran justificatives",
+        28,
+        accent_hex,
+    ));
     if data.screenshots.is_empty() {
         docx = docx.add_paragraph(body_paragraph("Aucune capture jointe."));
     } else {
@@ -211,7 +255,11 @@ pub fn write_client_docx(
     }
 
     // 5. Anomalies Summary grouped by severity
-    docx = docx.add_paragraph(heading_paragraph("5. Synthèse des anomalies", 28));
+    docx = docx.add_paragraph(heading_paragraph_colored(
+        "5. Synthèse des anomalies",
+        28,
+        accent_hex,
+    ));
     let severity_groups = [
         (FindingSeverity::Blocking, "Bloquant"),
         (FindingSeverity::Critical, "Critiques"),
@@ -228,7 +276,7 @@ pub fn write_client_docx(
                 .filter(|a| a.severity == sev)
                 .collect();
             if !matching.is_empty() {
-                docx = docx.add_paragraph(heading_paragraph(heading, 24));
+                docx = docx.add_paragraph(heading_paragraph_colored(heading, 24, accent_hex));
                 for anom in matching {
                     docx = docx.add_paragraph(body_paragraph(&format!(
                         "• {} — {}",
@@ -240,9 +288,10 @@ pub fn write_client_docx(
     }
 
     // 6. Change Requests & Business Questions
-    docx = docx.add_paragraph(heading_paragraph(
+    docx = docx.add_paragraph(heading_paragraph_colored(
         "6. Demandes d'évolution & Questions métier",
         28,
+        accent_hex,
     ));
     if data.change_requests.is_empty() {
         docx = docx.add_paragraph(body_paragraph("Aucune demande d'évolution enregistrée."));
@@ -269,9 +318,15 @@ pub fn write_client_docx(
     Ok(output_path.to_path_buf())
 }
 
-fn heading_paragraph(text: &str, size_half_pt: usize) -> Paragraph {
+fn heading_paragraph_colored(text: &str, size_half_pt: usize, color_hex: &str) -> Paragraph {
     Paragraph::new()
-        .add_run(Run::new().add_text(text).bold().size(size_half_pt))
+        .add_run(
+            Run::new()
+                .add_text(text)
+                .bold()
+                .size(size_half_pt)
+                .color(color_hex),
+        )
         .keep_next(true)
 }
 
@@ -291,10 +346,10 @@ fn shaded_cell(text: &str, fill_hex: &str, text_hex: &str) -> TableCell {
         )
 }
 
-fn table_header_row(cols: &[&str]) -> TableRow {
+fn table_header_row(cols: &[&str], accent_hex: &str) -> TableRow {
     TableRow::new(
         cols.iter()
-            .map(|col| shaded_cell(col, "E8EAED", "202124"))
+            .map(|col| shaded_cell(col, accent_hex, "FFFFFF"))
             .collect(),
     )
 }

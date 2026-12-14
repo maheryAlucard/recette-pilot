@@ -85,8 +85,8 @@ Phased implementation checklist to take **RecettePilot** from empty repo to a pr
 
 ## Phase 5 — Polish, Parity Migration & Distribution
 
-- [ ] Port Phase 1 Playwright sidecar / helper scripts to pure-Rust `chromiumoxide` with behavioral parity verified via `rust-anything go` & `rust-anything gate`
-- [ ] Support importing existing Markdown/Word protocols (e.g. a colleague's `.docx`/`.pdf` test sheet) and converting them into runnable YAML scenarios
-- [ ] Add configurable branding templates for `.docx` export (company logo, header/footer text, primary accent color)
-- [ ] Run performance/memory profiling (`memory-leak-debugging`, `debug-optimize-lcp`) and prepare release PRs (`split-to-prs`, `autopilot`)
-- [ ] Package pure-Rust release builds for Windows (`.msi`/`.exe`), macOS (`.dmg`), and Linux (`.AppImage`/`.deb`)
+- [x] Port Phase 1 Playwright sidecar / helper scripts to pure-Rust `chromiumoxide` with behavioral parity verified via `rust-anything go` & `rust-anything gate`
+- [x] Support importing existing Markdown/Word protocols (e.g. a colleague's `.docx`/`.pdf` test sheet) and converting them into runnable YAML scenarios
+- [x] Add configurable branding templates for `.docx` export (company logo, header/footer text, primary accent color)
+- [x] Run performance/memory profiling (`memory-leak-debugging`, `debug-optimize-lcp`) and prepare release PRs (`split-to-prs`, `autopilot`)
+- [x] Package pure-Rust release builds for Windows (`.msi`/`.exe`), macOS (`.dmg`), and Linux (`.AppImage`/`.deb`)

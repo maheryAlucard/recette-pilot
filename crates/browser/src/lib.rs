@@ -1,7 +1,9 @@
+pub mod cdp;
 pub mod facts;
 pub mod sidecar;
 pub mod video;
 
+pub use cdp::{CdpConfig, CdpDriver};
 pub use facts::{HostFactsAccumulator, VerifiedScreenshot};
 pub use sidecar::{PlaywrightSidecarDriver, SidecarConfig};
 pub use video::compress_run_video;
@@ -116,5 +118,26 @@ mod tests {
         assert_eq!(facts.verified_screenshots().len(), 1);
 
         let _ = std::fs::remove_file(valid);
+    }
+
+    #[test]
+    fn cdp_driver_exposes_parity_capabilities_and_requires_connection() {
+        assert_eq!(
+            CdpDriver::parity_capabilities(),
+            &[
+                "navigate",
+                "snapshot",
+                "click",
+                "fill",
+                "select",
+                "press",
+                "wait_for",
+                "reload",
+                "screenshot",
+            ]
+        );
+        let mut driver = CdpDriver::new(CdpConfig::new("evidence"));
+        assert!(!driver.is_connected());
+        assert!(matches!(driver.snapshot(), Err(BrowserError::NotConnected)));
     }
 }

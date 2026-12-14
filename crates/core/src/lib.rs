@@ -1,4 +1,5 @@
 pub mod diff;
+pub mod importer;
 pub mod plan;
 pub mod registry;
 
@@ -6,6 +7,7 @@ pub use diff::{
     AnomalyFingerprint, DiffChange, RunComparisonInput, RunDiff, ScenarioDiff,
     ScenarioOutcomeSummary, compute_run_diff,
 };
+pub use importer::{export_plan_to_yaml, import_markdown_protocol};
 pub use plan::{AccountSpec, PlanError, ScenarioSpec, SuiteMeta, TestPlan, substitute_template};
 pub use registry::{BalanceSnapshot, CreatedEntity, TestDataRegistry};
 
@@ -420,5 +422,40 @@ scenarios:
         assert_eq!(diff.newly_fixed_anomalies, vec![fixed_anomaly]);
         assert_eq!(diff.regressed_anomalies, vec![regressed_anomaly]);
         assert_eq!(diff.persistent_anomalies, vec![persistent_anomaly]);
+    }
+
+    #[test]
+    fn markdown_protocol_imports_and_roundtrips_through_yaml() {
+        let md = r#"
+# Test Sheet
+
+## Authentification
+### T01: Connexion gérant
+- [ ] Ouvrir /login
+- [ ] Cliquer sur Se connecter
+
+## Approvisionnement
+### Création bon de commande
+1. Ouvrir /purchases/create
+2. Enregistrer le bon
+"#;
+        let plan = import_markdown_protocol(
+            md,
+            "Imported Suite",
+            "https://dev.bluestocks.xyz",
+            "fr",
+        );
+        assert_eq!(plan.scenarios.len(), 2);
+        assert_eq!(plan.scenarios[0].id, "T01");
+        assert_eq!(plan.scenarios[0].module, "Authentification");
+        assert_eq!(plan.scenarios[0].steps.len(), 2);
+        assert_eq!(plan.scenarios[1].id, "T01");
+        assert_eq!(plan.scenarios[1].module, "Approvisionnement");
+        assert_eq!(plan.scenarios[1].steps.len(), 2);
+
+        let yaml = export_plan_to_yaml(&plan).unwrap();
+        let reparsed = TestPlan::parse_yaml(&yaml).unwrap();
+        assert_eq!(reparsed.scenarios.len(), 2);
+        assert_eq!(reparsed.scenarios[1].title, "Création bon de commande");
     }
 }

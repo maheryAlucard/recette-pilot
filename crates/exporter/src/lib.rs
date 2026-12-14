@@ -5,8 +5,8 @@ pub mod model;
 pub use docx::{validate_report_for_docx, write_client_docx};
 pub use markdown::{render_technical_markdown, write_technical_markdown};
 pub use model::{
-    ExportError, KpiSummary, RecetteReportData, ScenarioReportRow, ScenarioReportStatus,
-    ScreenshotFigure,
+    BrandingTemplate, ExportError, KpiSummary, RecetteReportData, ScenarioReportRow,
+    ScenarioReportStatus, ScreenshotFigure,
 };
 
 use thiserror::Error;
@@ -195,6 +195,7 @@ mod tests {
                 caption: "Facture fournisseur validée".to_string(),
                 file_path: screenshot_path,
             }],
+            branding: BrandingTemplate::default(),
         }
     }
 
@@ -247,5 +248,34 @@ mod tests {
         let err = write_client_docx(&report, &docx_path).unwrap_err();
         assert!(matches!(err, ExportError::SanitizationFailed(_)));
         assert!(!docx_path.exists());
+    }
+
+    #[test]
+    fn client_docx_applies_branding_template() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("recettepilot_brand_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("shot.png");
+        let logo_path = dir.join("logo.png");
+        let docx_path = dir.join("branded_report.docx");
+        std::fs::write(&png_path, PNG_1X1).unwrap();
+        std::fs::write(&logo_path, PNG_1X1).unwrap();
+
+        let mut report = sample_report(png_path);
+        report.branding = BrandingTemplate {
+            logo_path: Some(logo_path),
+            header_text: Some("Bluestocks — Rapport Confidentiel".to_string()),
+            footer_text: Some("Page générée par RecettePilot".to_string()),
+            accent_color_hex: "#0F4C81".to_string(),
+        };
+
+        let saved = write_client_docx(&report, &docx_path).unwrap();
+        let bytes = std::fs::read(&saved).unwrap();
+        assert_eq!(&bytes[..4], b"PK\x03\x04");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

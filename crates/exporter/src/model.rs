@@ -70,6 +70,33 @@ pub struct ScreenshotFigure {
     pub file_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrandingTemplate {
+    #[serde(default)]
+    pub logo_path: Option<PathBuf>,
+    #[serde(default)]
+    pub header_text: Option<String>,
+    #[serde(default)]
+    pub footer_text: Option<String>,
+    #[serde(default = "default_accent_color")]
+    pub accent_color_hex: String,
+}
+
+fn default_accent_color() -> String {
+    "1A73E8".to_string()
+}
+
+impl Default for BrandingTemplate {
+    fn default() -> Self {
+        Self {
+            logo_path: None,
+            header_text: None,
+            footer_text: None,
+            accent_color_hex: default_accent_color(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KpiSummary {
     pub total: usize,
@@ -100,6 +127,8 @@ pub struct RecetteReportData {
     pub change_requests: Vec<ChangeRequest>,
     #[serde(default)]
     pub screenshots: Vec<ScreenshotFigure>,
+    #[serde(default)]
+    pub branding: BrandingTemplate,
 }
 
 impl RecetteReportData {
